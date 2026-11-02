@@ -401,6 +401,8 @@ $productos = $stmt->fetchAll(PDO::FETCH_ASSOC);
 </div>
 
 <script>
+function toggleSidebar() { document.getElementById('sidebar').classList.toggle('collapsed'); }
+
 // [FEATURE-DISENO-SALIDAS-COMO-ENTRADAS] (espejo de admin/inventario_salidas.php) Portado de
 // entradas.php a peticion del usuario -- mismo diseno de buscador+chip+stock-info que
 // "Entradas", adaptado a que aqui la cantidad se RESTA en vez de sumarse (tope al stock

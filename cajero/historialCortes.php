@@ -1,8 +1,9 @@
-﻿<?php
+<?php
 ini_set('session.cookie_httponly', '1');
 ini_set('session.cookie_samesite', 'Lax');
 session_start();
 require_once '../includes/auth.php';
+require_once '../includes/icons.php';
 require_once '../config/database.php';
 require_once '../includes/topbar_info.php';
 verificarSesion();
@@ -15,6 +16,11 @@ $params = [$_SESSION['usuario_id']];
 
 if ($fecha) { $where .= " AND DATE(c.abierta_en) = ?"; $params[] = $fecha; }
 
+// [FIX] Mismos estados que corteCaja.php ('Completada','Modificado','Devuelto'):
+// tras una devolución parcial la venta pasa a 'Modificado' y antes desaparecía de este
+// historial aunque el corte de esa noche sí la contó — los números no coincidían.
+// También se acepta 'Crédito' con acento (registros viejos) y se agregan los buckets
+// de Transferencia y la parte terminal de Mixto para que el desglose sume el total.
 $stmt = $pdo->prepare("
     SELECT c.*,
         s.nombre AS nombre_sucursal,
@@ -22,11 +28,13 @@ $stmt = $pdo->prepare("
         COALESCE(SUM(v.total),0) AS total_cobrado,
         COALESCE(SUM(CASE WHEN v.metodo_pago='Efectivo' THEN v.total ELSE 0 END),0) AS ef,
         COALESCE(SUM(CASE WHEN v.metodo_pago='Terminal' THEN v.total ELSE 0 END),0) AS term,
-        COALESCE(SUM(CASE WHEN v.metodo_pago='Credito' THEN v.total ELSE 0 END),0) AS cred,
-        COALESCE(SUM(CASE WHEN v.metodo_pago='Mixto' THEN v.monto_efectivo ELSE 0 END),0) AS mixto_ef
+        COALESCE(SUM(CASE WHEN v.metodo_pago IN ('Credito','Crédito') THEN v.total ELSE 0 END),0) AS cred,
+        COALESCE(SUM(CASE WHEN v.metodo_pago='Mixto' THEN v.monto_efectivo ELSE 0 END),0) AS mixto_ef,
+        COALESCE(SUM(CASE WHEN v.metodo_pago='Mixto' THEN v.monto_terminal ELSE 0 END),0) AS mixto_term,
+        COALESCE(SUM(CASE WHEN v.metodo_pago='Transferencia' THEN v.total ELSE 0 END),0) AS transf
     FROM cajas c
     JOIN sucursales s ON c.sucursal_id = s.sucursal_id
-    LEFT JOIN ventas v ON c.caja_id = v.caja_id AND v.estado = 'Completada'
+    LEFT JOIN ventas v ON c.caja_id = v.caja_id AND v.estado IN ('Completada','Modificado','Devuelto')
     $where
     GROUP BY c.caja_id
     ORDER BY c.abierta_en DESC
@@ -40,7 +48,7 @@ $totalCobrado = array_sum(array_column($cortes, 'total_cobrado'));
 $totalCortes  = count(array_filter($cortes, fn($c) => $c['estado'] === 'Cerrada'));
 
 // Corte seleccionado para ver detalle
-$verCorte   = intval($_GET['ver'] ?? 0);
+$verCorte   = intval(is_scalar($_GET['ver'] ?? null) ? $_GET['ver'] : 0);
 $detalleCorte = null;
 $detalleVentas = [];
 
@@ -60,7 +68,7 @@ if ($verCorte) {
                    cl.nombre_completo AS cliente
             FROM ventas v
             LEFT JOIN clientes cl ON v.cliente_id = cl.cliente_id
-            WHERE v.caja_id = ? AND v.estado = 'Completada'
+            WHERE v.caja_id = ? AND v.estado IN ('Completada','Modificado','Devuelto')
             ORDER BY v.created_at ASC
         ");
         $stmtV->execute([$verCorte]);
@@ -89,12 +97,13 @@ if ($verCorte) {
     .menu-item:hover { background: #eef8ff; color: #14ace7; }
     .menu-item.active { background: #eef8ff; border-left-color: #14ace7; color: #14ace7; font-weight: 600; }
     .divider { height: 1px; background: #f0f0f0; margin: 6px 8px; }
+    .menu-label { padding: 8px 16px 4px; font-size: 10px; font-weight: 700; color: #14ace7; text-transform: uppercase; letter-spacing: 0.5px; }
     .sidebar-footer { padding: 12px 16px; border-top: 1px solid #f0f0f0; font-size: 11px; color: #bbb; white-space: nowrap; }
     .main { flex: 1; display: flex; flex-direction: column; overflow: hidden; background: #f7f7f7; }
     .topbar { background: #14ace7; color: white; padding: 0 20px; height: 52px; display: flex; align-items: center; justify-content: space-between; flex-shrink: 0; }
     .topbar-left { display: flex; align-items: center; gap: 12px; }
     .topbar h2 { font-size: 15px; font-weight: 600; }
-    .toggle-btn { background: none; border: none; color: white; cursor: pointer; font-size: 20px; padding: 4px 8px; border-radius: 4px; }
+    .toggle-btn { background: none; border: none; color: white; cursor: pointer; font-size: 20px; padding: 4px 8px; border-radius: 4px; display: inline-flex; align-items: center; justify-content: center; }
     .toggle-btn:hover { background: rgba(255,255,255,0.2); }
     .topbar-right { display: flex; align-items: center; gap: 14px; font-size: 13px; }
     .logout-btn { background: rgba(255,255,255,0.2); border: 1px solid rgba(255,255,255,0.4); color: white; padding: 5px 14px; border-radius: 5px; cursor: pointer; font-size: 12px; }
@@ -150,7 +159,23 @@ if ($verCorte) {
     .dif-box.cuadrado { background: #e8f5e9; color: #2e7d32; }
     .dif-box.faltante  { background: #fdecea; color: #c0392b; }
     .dif-box.sobrante  { background: #fff8e1; color: #1565c0; }
-</style>
+    @media (max-width: 768px) {
+        body { overflow-x: hidden; }
+        .sidebar { position: fixed; top: 0; left: 0; height: 100%; z-index: 300; width: 0; transition: width 0.3s; }
+        .sidebar.collapsed { width: 260px; box-shadow: 4px 0 16px rgba(0,0,0,.15); }
+        .main { width: 100%; }
+        .topbar { padding: 0 12px; height: 48px; }
+        .topbar h2 { font-size: 13px; }
+        .topbar-right { gap: 8px; font-size: 12px; }
+        .topbar-right > span { display: none; }
+        .content { padding: 12px !important; display: block !important; }
+        .content > div + div { margin-top: 12px; }
+        .card { overflow-x: auto; }
+        th, td { padding: 8px 10px; font-size: 12px; }
+        .form-group input, .form-group select, .form-group textarea { font-size: 16px; }
+        .logout-btn { padding: 5px 10px; font-size: 11px; }
+    }
+    </style>
 
 <div class="sidebar" id="sidebar">
     <div class="sidebar-header">
@@ -159,27 +184,54 @@ if ($verCorte) {
     </div>
     <div class="sidebar-menu">
         <a class="menu-item" href="inicioCajero.php">Inicio</a>
+        <div class="divider"></div>
+
+        <div class="menu-label">Ventas</div>
         <a class="menu-item" href="nuevaVenta.php">Nueva venta</a>
         <a class="menu-item" href="historialVentas.php">Historial de ventas</a>
+        <a class="menu-item" href="ventasPendientes.php">Ventas a Domicilio</a>
+        <a class="menu-item" href="devoluciones.php">Devoluciones</a>
         <div class="divider"></div>
+
+        <div class="menu-label">Caja</div>
         <a class="menu-item" href="abrirCaja.php">Abrir caja</a>
         <a class="menu-item" href="corteCaja.php">Corte de caja</a>
         <a class="menu-item active" href="historialCortes.php">Historial de cortes</a>
         <div class="divider"></div>
+
+        <div class="menu-label">Clientes</div>
         <a class="menu-item" href="clientes.php">Clientes</a>
         <a class="menu-item" href="creditos.php">Créditos</a>
-        <a class="menu-item" href="abonos.php">Abonos</a>
         <div class="divider"></div>
-        <a class="menu-item" href="ventasPendientes.php">Ventas pendientes</a>
-        <a class="menu-item" href="devoluciones.php">Devoluciones</a>
+
+        <div class="menu-label">Consultar</div>
+        <a class="menu-item" href="promociones.php">Promociones</a>
+        <a class="menu-item" href="paquetes.php">Paquetes</a>
+        <a class="menu-item" href="masVendidos.php">Más vendidos</a>
+        <a class="menu-item" href="historial.php">Movimientos</a>
     </div>
     <div class="sidebar-footer">v1.0.0</div>
 </div>
+<script>
+// Restaurar el scroll del sidebar ANTES de que se pinte el resto de la pagina — si se
+// hace hasta el <script> del final, primero se ve el sidebar en 0 y luego "salta" a la
+// posicion guardada, dando sensacion de lag. Aqui corre justo despues del sidebar, antes
+// de que el navegador tenga que parsear el resto del contenido de la pagina.
+(function() {
+    var menu = document.querySelector('.sidebar-menu');
+    if (!menu) return;
+    var saved = sessionStorage.getItem('cajeroInvSidebarScroll');
+    if (saved !== null) menu.scrollTop = parseInt(saved, 10) || 0;
+    menu.addEventListener('scroll', function() {
+        sessionStorage.setItem('cajeroInvSidebarScroll', menu.scrollTop);
+    });
+})();
+</script>
 
 <div class="main">
     <div class="topbar">
         <div class="topbar-left">
-            <button class="toggle-btn" onclick="toggleSidebar()">&#9776;</button>
+            <button class="toggle-btn" onclick="toggleSidebar()"><?= icono('menu') ?></button>
             <h2>Historial de cortes</h2>
         </div>
         <div class="topbar-right">
@@ -211,12 +263,19 @@ if ($verCorte) {
             <?php if (count($cortes) > 0): ?>
                 <?php foreach ($cortes as $c): ?>
                 <?php
+                    // [FIX-C9] diferencia=NULL significa que la caja se cerro automaticamente
+                    // (sin arqueo real), no que "no hubo diferencia". Antes ?? 0 volvia ambos
+                    // casos indistinguibles y se mostraba "Cuadrada" para turnos nunca contados.
+                    $difSinVerificar = $c['diferencia'] === null;
                     $dif = floatval($c['diferencia'] ?? 0);
-                    $difClass = $dif == 0 ? 'dif-ok' : ($dif < 0 ? 'dif-neg' : 'dif-pos');
-                    $difLabel = $dif == 0 ? 'Cuadrada' : ($dif < 0 ? '-$'.number_format(abs($dif),2) : '+$'.number_format($dif,2));
+                    $difClass = $difSinVerificar ? 'dif-neg' : ($dif == 0 ? 'dif-ok' : ($dif < 0 ? 'dif-neg' : 'dif-pos'));
+                    $difLabel = $difSinVerificar ? 'Sin verificar' : ($dif == 0 ? 'Cuadrada' : ($dif < 0 ? '-$'.number_format(abs($dif),2) : '+$'.number_format($dif,2)));
                     $esSeleccionado = $verCorte === intval($c['caja_id']);
                 ?>
-                <a href="historialCortes.php?ver=<?= $c['caja_id'] ?><?= $fecha?'&fecha='.$fecha:'' ?>"
+                <?php /* [FIX-CRIT-D3-01] (portado de admin/cajero_historialCortes.php): $fecha
+                (de $_GET) se interpolaba cruda dentro de un href — XSS reflejado. urlencode()
+                la vuelve inerte en un atributo de URL. */ ?>
+                <a href="historialCortes.php?ver=<?= $c['caja_id'] ?><?= $fecha?'&fecha='.urlencode($fecha):'' ?>"
                    class="corte-item <?= $esSeleccionado?'seleccionado':'' ?>"
                    style="text-decoration:none;display:block;">
                     <div class="corte-header">
@@ -245,8 +304,11 @@ if ($verCorte) {
                     </div>
                     <div class="corte-desglose">
                         <span>Ef: $<?= number_format($c['ef']+$c['mixto_ef'],2) ?></span>
-                        <span>Term: $<?= number_format($c['term'],2) ?></span>
+                        <span>Term: $<?= number_format($c['term']+$c['mixto_term'],2) ?></span>
                         <span>Cred: $<?= number_format($c['cred'],2) ?></span>
+                        <?php if (floatval($c['transf']) > 0): ?>
+                        <span>Transf: $<?= number_format($c['transf'],2) ?></span>
+                        <?php endif; ?>
                     </div>
                 </a>
                 <?php endforeach; ?>
@@ -271,7 +333,13 @@ if ($verCorte) {
                         <div class="det-fila"><span>Monto apertura</span><span>$<?= number_format($detalleCorte['monto_apertura'],2) ?></span></div>
                     </div>
 
-                    <?php if ($detalleCorte['estado'] === 'Cerrada'): ?>
+                    <?php if ($detalleCorte['estado'] === 'Cerrada' && $detalleCorte['diferencia'] === null): ?>
+                    <!-- [FIX-C9] Cierre automatico (sin arqueo real) — no mostrar montos NULL como $0.00 "cuadrada" -->
+                    <div class="det-seccion">
+                        <h4>Resultado del corte</h4>
+                        <div class="dif-box faltante"><?= icono('triangle-alert') ?> Cierre automático — no se registró un conteo de efectivo para este turno.</div>
+                    </div>
+                    <?php elseif ($detalleCorte['estado'] === 'Cerrada'): ?>
                     <div class="det-seccion">
                         <h4>Resultado del corte</h4>
                         <div class="det-fila"><span>Efectivo esperado</span><span>$<?= number_format($detalleCorte['monto_esperado']??0,2) ?></span></div>
@@ -279,16 +347,25 @@ if ($verCorte) {
                         <?php
                             $dif = floatval($detalleCorte['diferencia']??0);
                             $difBoxClass = $dif==0?'cuadrado':($dif<0?'faltante':'sobrante');
-                            $difBoxLabel = $dif==0?'✅ Caja cuadrada':($dif<0?'⚠ Faltante: $'.number_format(abs($dif),2):'📌 Sobrante: $'.number_format($dif,2));
+                            $difBoxLabel = $dif==0?icono('circle-check-big').' Caja cuadrada':($dif<0?icono('triangle-alert').' Faltante: $'.number_format(abs($dif),2):icono('pin').' Sobrante: $'.number_format($dif,2));
                         ?>
                         <div class="dif-box <?= $difBoxClass ?>"><?= $difBoxLabel ?></div>
                     </div>
                     <?php endif; ?>
 
+                    <?php // [FIX-CONSISTENCIA] "observaciones" (apertura) y "observaciones_cierre" (cierre)
+                          // son columnas separadas — se muestran por separado en vez de solo la de apertura. ?>
                     <?php if ($detalleCorte['observaciones']): ?>
                     <div class="det-seccion">
-                        <h4>Observaciones</h4>
+                        <h4>Observaciones de apertura</h4>
                         <p style="font-size:13px;color:#555;"><?= htmlspecialchars($detalleCorte['observaciones']) ?></p>
+                    </div>
+                    <?php endif; ?>
+
+                    <?php if (!empty($detalleCorte['observaciones_cierre'])): ?>
+                    <div class="det-seccion">
+                        <h4>Observaciones de cierre</h4>
+                        <p style="font-size:13px;color:#555;"><?= htmlspecialchars($detalleCorte['observaciones_cierre']) ?></p>
                     </div>
                     <?php endif; ?>
 
@@ -331,4 +408,3 @@ function toggleSidebar() { document.getElementById('sidebar').classList.toggle('
 <script src="../includes/auto_filter.js"></script>
 </body>
 </html>
-

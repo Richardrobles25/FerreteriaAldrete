@@ -1,28 +1,32 @@
-﻿<?php
+<?php
 ini_set('session.cookie_httponly', '1');
 ini_set('session.cookie_samesite', 'Lax');
 session_start();
 require_once '../includes/auth.php';
+require_once '../includes/icons.php';
 require_once '../config/database.php';
 require_once '../includes/topbar_info.php';
 verificarSesion();
 verificarRol(['Administrador', 'Inventario', 'Inventario/Cajero']);
 
 // Ver detalle de compra
-$verDetalle = intval($_GET['ver'] ?? 0);
+$verDetalle = intval(is_scalar($_GET['ver'] ?? null) ? $_GET['ver'] : 0);
 $detalle    = null;
 $detalleProductos = [];
 
 if ($verDetalle) {
+    // [FIX-M2] Se agrega "AND cp.sucursal_id = ?" (mismo filtro que ya usa la lista de la
+    // izquierda) para que no se pueda ver el detalle de una compra de otra sucursal
+    // adivinando/incrementando el numero en "?ver=".
     $stmt = $pdo->prepare("
         SELECT cp.*, p.nombre AS nombre_proveedor, s.nombre AS nombre_sucursal, u.nombre_completo AS usuario
         FROM compras_proveedor cp
         JOIN proveedores p ON cp.proveedor_id = p.proveedor_id
         JOIN sucursales s ON cp.sucursal_id = s.sucursal_id
         JOIN usuarios u ON cp.usuario_id = u.usuario_id
-        WHERE cp.compras_proveedor_id = ?
+        WHERE cp.compras_proveedor_id = ? AND cp.sucursal_id = ?
     ");
-    $stmt->execute([$verDetalle]);
+    $stmt->execute([$verDetalle, $_SESSION['sucursal_id']]);
     $detalle = $stmt->fetch(PDO::FETCH_ASSOC);
 
     if ($detalle) {
@@ -37,54 +41,209 @@ if ($verDetalle) {
     }
 }
 
-// ── Migración: asegurar columna proveedor_id en movimientos_inventario ────────
-$colExiste = $pdo->query("SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS
-    WHERE TABLE_SCHEMA = DATABASE()
-      AND TABLE_NAME   = 'movimientos_inventario'
-      AND COLUMN_NAME  = 'proveedor_id'")->fetchColumn();
-if (!$colExiste) {
-    $pdo->exec("ALTER TABLE movimientos_inventario ADD COLUMN proveedor_id INT NULL DEFAULT NULL");
-}
+// [FIX-CONSISTENCIA REVERTIDO 2026-08-26] Regla confirmada: cualquier rol puede editar
+// precio/nombre/categoria de un producto que YA tiene en su sucursal — y esta pantalla solo
+// deja comprar productos con stock_sucursal.activo=1 en la sucursal del usuario (ver query de
+// $productos abajo), nunca un producto ajeno. Lo único restringido a Administrador es CREAR
+// productos nuevos e importar por Excel (ver productos.php).
+$puedeEditarPrecios = true;
 
 // Procesar nueva compra
 $errores = [];
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$verDetalle) {
-    $proveedor_id = intval($_POST['proveedor_id'] ?? 0);
-    $notas        = trim($_POST['notas'] ?? '');
-    $items        = json_decode($_POST['items'] ?? '[]', true);
+    // [FIX-A1] Verificar CSRF antes de procesar la compra
+    requerirCSRF($_POST['_token'] ?? '', 'compras.php');
+    $proveedor_id = intval(is_scalar($_POST['proveedor_id'] ?? null) ? $_POST['proveedor_id'] : 0);
+    $notas        = trim(is_scalar($_POST['notas'] ?? null) ? (string)$_POST['notas'] : '');
+    $itemsRaw     = is_scalar($_POST['items'] ?? null) ? $_POST['items'] : '[]';
+    $items        = json_decode($itemsRaw ?? '[]', true);
+
+    if (!$puedeEditarPrecios && is_array($items)) {
+        foreach ($items as &$itemSinPrecio) { $itemSinPrecio['actualizar_precio'] = false; }
+        unset($itemSinPrecio);
+    }
 
     if (!$proveedor_id)    $errores[] = 'Selecciona un proveedor.';
-    if (empty($items))     $errores[] = 'Agrega al menos un producto.';
+    // [FIX-ACTIVO-NO-REVALIDADO] El proveedor solo se filtra por activo=1 en la lista del
+    // buscador (cosmetico) -- un POST enviado despues de que el proveedor se desactivo a
+    // medio proceso (ej. otra pestana) se aceptaba igual. Confirmado en vivo.
+    if ($proveedor_id) {
+        $stmtProvActivo = $pdo->prepare("SELECT activo FROM proveedores WHERE proveedor_id = ?");
+        $stmtProvActivo->execute([$proveedor_id]);
+        if (!$stmtProvActivo->fetchColumn()) {
+            $errores[] = 'El proveedor seleccionado ya no está activo. Recarga la página e intenta de nuevo.';
+        }
+    }
+    if (!is_array($items) || empty($items)) $errores[] = 'Agrega al menos un producto.';
+
+    // [FIX] Validar cada item ANTES de escribir nada en la base de datos.
+    // Antes cantidad/precio_unitario se usaban tal cual venian del carrito: una cantidad
+    // negativa restaba stock en vez de sumarlo (registrado como si fuera una "compra"),
+    // y un precio negativo dejaba totales negativos en el historial.
+    if (empty($errores)) {
+        foreach ($items as $idx => $item) {
+            $prodIdChk = intval($item['producto_id'] ?? 0);
+            $cantChk   = floatval($item['cantidad'] ?? 0);
+            $precChk   = floatval($item['precio_unitario'] ?? -1);
+            if ($prodIdChk <= 0) {
+                $errores[] = 'Uno de los productos del carrito es inválido.';
+                break;
+            }
+            // [FEATURE-COMPRA-PRODUCTOS-POR-PROVEEDOR] (espejo de admin/inventario_compras.php)
+            // El buscador del navegador ya solo ofrece productos ligados al proveedor elegido,
+            // pero eso es cosmetico -- un POST directo podia mandar cualquier producto_id sin
+            // relacion real con el proveedor. Se revalida aqui contra producto_proveedor.
+            $stmtRelChk = $pdo->prepare("SELECT 1 FROM producto_proveedor WHERE producto_id = ? AND proveedor_id = ?");
+            $stmtRelChk->execute([$prodIdChk, $proveedor_id]);
+            if (!$stmtRelChk->fetchColumn()) {
+                $errores[] = '"' . ($item['nombre_producto'] ?? 'Uno de los productos') . '" no está relacionado con el proveedor seleccionado.';
+                break;
+            }
+            if ($cantChk <= 0) {
+                $errores[] = 'La cantidad de "' . ($item['nombre_producto'] ?? 'un producto') . '" debe ser mayor a 0.';
+                break;
+            }
+            if ($precChk < 0) {
+                $errores[] = 'El precio unitario de "' . ($item['nombre_producto'] ?? 'un producto') . '" no puede ser negativo.';
+                break;
+            }
+            // [FIX-PRECIO-MAX-01] precio_compra/venta/mayoreo son DECIMAL(10,2) (tope tecnico
+            // 99,999,999.99), pero ninguna compra real a proveedor llega a eso — un tope de
+            // $500,000 (igual al que ya usan abrirCaja/corteCaja) atrapa un error de dedo antes.
+            if ($precChk > 500000) {
+                $errores[] = 'El precio unitario de "' . ($item['nombre_producto'] ?? 'un producto') . '" no puede ser mayor a $500,000.00.';
+                break;
+            }
+            // [FIX-STOCK-MAX-COMPRA] cantidad se suma directo a stock_actual (DECIMAL(10,3),
+            // tope tecnico 9,999,999.999) y se guarda tal cual en compra_productos.cantidad
+            // (mismo tipo) — sin este tope, un error de dedo (un cero de mas) se trunca en
+            // silencio al maximo de la columna en vez de rechazarse. Mismo tope de 999,999 que
+            // ya usa entradas.php para el mismo campo.
+            if ($cantChk > 999999) {
+                $errores[] = 'La cantidad de "' . ($item['nombre_producto'] ?? 'un producto') . '" no puede ser mayor a 999,999.';
+                break;
+            }
+            // [FIX-ALTO-C-04] (portado de admin/inventario_compras.php): antes se aceptaba
+            // cualquier decimal para cualquier producto, igual que en Salidas: un producto
+            // por Unidad podía "entrar" 3.7 piezas.
+            $stmtTipoChk = $pdo->prepare("SELECT tipo_venta, precio_compra FROM productos WHERE producto_id = ?");
+            $stmtTipoChk->execute([$prodIdChk]);
+            $prodChk      = $stmtTipoChk->fetch(PDO::FETCH_ASSOC);
+            $tipoVentaChk = $prodChk ? $prodChk['tipo_venta'] : false;
+            if ($tipoVentaChk !== false && $tipoVentaChk !== 'Suelto' && floor($cantChk) != $cantChk) {
+                $errores[] = '"' . ($item['nombre_producto'] ?? 'Un producto') . '" se maneja por unidad; la cantidad debe ser un número entero.';
+                break;
+            }
+            // [FIX-ALTO-C-05] (portado de admin/inventario_compras.php): antes, si
+            // "actualizar_precio" venía marcado con un precio de compra de $0 (captura vacía
+            // o error de dedo), el margen se aplicaba sobre $0 y el precio de venta quedaba
+            // en $0 sin ningún aviso — el producto se regalaba en el POS hasta que alguien
+            // lo notara.
+            if (!empty($item['actualizar_precio']) && $precChk <= 0) {
+                $errores[] = 'No puedes actualizar el precio de venta de "' . ($item['nombre_producto'] ?? 'un producto') . '" con un precio de compra de $0.';
+                break;
+            }
+            // [FIX-PRECIO-SOLO-SUBE] (portado de admin/inventario_compras.php): el buscador ya
+            // solo muestra el checkbox "Actualizar precios en inventario" cuando el precio
+            // nuevo es mayor al de catálogo, pero eso es cosmético -- un POST directo podía
+            // mandar "actualizar_precio":true con un precio igual o menor y bajar el precio de
+            // venta sin que la UI lo permitiera nunca.
+            $precioCompraCatalogo = $prodChk ? floatval($prodChk['precio_compra']) : 0;
+            if (!empty($item['actualizar_precio']) && $precioCompraCatalogo > 0 && $precChk <= $precioCompraCatalogo) {
+                $errores[] = 'Solo puedes actualizar el precio de "' . ($item['nombre_producto'] ?? 'un producto') . '" si el nuevo precio de compra es mayor al actual ($' . number_format($precioCompraCatalogo, 2) . ').';
+                break;
+            }
+        }
+    }
 
     if (empty($errores)) {
-        $total = array_sum(array_map(fn($i) => $i['cantidad'] * $i['precio_unitario'], $items));
+        // [FIX] Envolver toda la compra en una transacción: si algo falla a la mitad
+        // (por ejemplo un producto que ya no existe), antes se quedaban productos ya
+        // insertados con su stock ya sumado, sin la compra completa. Ahora, si algo
+        // falla, se revierte todo — o se guarda completa, o no se guarda nada.
+        $pdo->beginTransaction();
+        try {
+            $total = array_sum(array_map(fn($i) => floatval($i['cantidad']) * floatval($i['precio_unitario']), $items));
 
-        $stmt = $pdo->prepare("INSERT INTO compras_proveedor (proveedor_id, usuario_id, sucursal_id, total, notas) VALUES (?,?,?,?,?)");
-        $stmt->execute([$proveedor_id, $_SESSION['usuario_id'], $_SESSION['sucursal_id'], $total, $notas]);
-        $compra_id = $pdo->lastInsertId();
+            $stmt = $pdo->prepare("INSERT INTO compras_proveedor (proveedor_id, usuario_id, sucursal_id, total, notas) VALUES (?,?,?,?,?)");
+            $stmt->execute([$proveedor_id, $_SESSION['usuario_id'], $_SESSION['sucursal_id'], $total, $notas]);
+            $compra_id = $pdo->lastInsertId();
 
-        foreach ($items as $item) {
-            $subtotal = $item['cantidad'] * $item['precio_unitario'];
-            $pdo->prepare("INSERT INTO compra_productos (compra_id, producto_id, cantidad, precio_unitario, subtotal) VALUES (?,?,?,?,?)")
-                ->execute([$compra_id, $item['producto_id'], $item['cantidad'], $item['precio_unitario'], $subtotal]);
+            foreach ($items as $item) {
+                $prodId   = intval($item['producto_id']);
+                $cantidad = floatval($item['cantidad']);
+                $precio   = floatval($item['precio_unitario']);
+                $subtotal = round($cantidad * $precio, 2);
 
-            $stmtS = $pdo->prepare("SELECT stock_actual FROM stock_sucursal WHERE producto_id = ? AND sucursal_id = ?");
-            $stmtS->execute([$item['producto_id'], $_SESSION['sucursal_id']]);
-            $stockAnterior = $stmtS->fetchColumn();
-            $stockNuevo    = $stockAnterior + $item['cantidad'];
+                $pdo->prepare("INSERT INTO compra_productos (compra_id, producto_id, cantidad, precio_unitario, subtotal) VALUES (?,?,?,?,?)")
+                    ->execute([$compra_id, $prodId, $cantidad, $precio, $subtotal]);
 
-            $pdo->prepare("UPDATE stock_sucursal SET stock_actual = ? WHERE producto_id = ? AND sucursal_id = ?")->execute([$stockNuevo, $item['producto_id'], $_SESSION['sucursal_id']]);
-            $pdo->prepare("INSERT INTO movimientos_inventario (producto_id, usuario_id, sucursal_id, tipo, cantidad, stock_anterior, stock_nuevo, motivo, proveedor_id) VALUES (?,?,?,'Entrada',?,?,?,?,?)")
-                ->execute([$item['producto_id'], $_SESSION['usuario_id'], $_SESSION['sucursal_id'], $item['cantidad'], $stockAnterior, $stockNuevo, 'Compra a proveedor #'.$compra_id, $proveedor_id]);
+                // Candado sobre la fila de stock para evitar condicion de carrera con
+                // ventas u otras compras simultaneas sobre el mismo producto.
+                // [FIX-ACTIVO-NO-REVALIDADO] "activo=1" antes no se revisaba aqui -- un
+                // producto dado de baja de esta sucursal DESPUES de agregarlo al carrito (ej.
+                // otra pestana) seguia aceptando la compra y sumandole stock. Confirmado en
+                // vivo.
+                $stmtS = $pdo->prepare("SELECT stock_actual FROM stock_sucursal WHERE producto_id = ? AND sucursal_id = ? AND activo = 1 FOR UPDATE");
+                $stmtS->execute([$prodId, $_SESSION['sucursal_id']]);
+                $stockActualRow = $stmtS->fetchColumn();
+                if ($stockActualRow === false) {
+                    throw new Exception('Uno de los productos ya no está disponible en esta sucursal (fue dado de baja). Recarga la página e intenta de nuevo.');
+                }
+                $stockAnterior = floatval($stockActualRow);
+                $stockNuevo    = $stockAnterior + $cantidad;
+
+                $pdo->prepare("UPDATE stock_sucursal SET stock_actual = ? WHERE producto_id = ? AND sucursal_id = ?")->execute([$stockNuevo, $prodId, $_SESSION['sucursal_id']]);
+
+                // Actualizar precios si el usuario lo solicitó
+                if (!empty($item['actualizar_precio'])) {
+                    $nuevoPrecioCompra = $precio;
+
+                    // Obtener precios actuales para calcular los márgenes
+                    $stmtPrecios = $pdo->prepare("SELECT precio_compra, precio_venta, precio_mayoreo FROM productos WHERE producto_id = ?");
+                    $stmtPrecios->execute([$prodId]);
+                    $precios = $stmtPrecios->fetch(PDO::FETCH_ASSOC);
+
+                    $precioCompraViejo = floatval($precios['precio_compra']);
+                    $precioVentaViejo  = floatval($precios['precio_venta']);
+                    $precioMayoreoViejo = floatval($precios['precio_mayoreo']);
+
+                    // Calcular nuevos precios manteniendo el mismo margen de ganancia
+                    if ($precioCompraViejo > 0) {
+                        $margenVenta    = ($precioVentaViejo - $precioCompraViejo) / $precioCompraViejo;
+                        $margenMayoreo  = $precioMayoreoViejo > 0
+                            ? ($precioMayoreoViejo - $precioCompraViejo) / $precioCompraViejo
+                            : 0;
+                        $nuevoPrecioVenta   = round($nuevoPrecioCompra * (1 + $margenVenta), 2);
+                        $nuevoPrecioMayoreo = $precioMayoreoViejo > 0
+                            ? round($nuevoPrecioCompra * (1 + $margenMayoreo), 2)
+                            : $precioMayoreoViejo;
+                    } else {
+                        $nuevoPrecioVenta   = $precioVentaViejo;
+                        $nuevoPrecioMayoreo = $precioMayoreoViejo;
+                    }
+
+                    $pdo->prepare("UPDATE productos SET precio_compra = ?, precio_venta = ?, precio_mayoreo = ? WHERE producto_id = ?")
+                        ->execute([$nuevoPrecioCompra, $nuevoPrecioVenta, $nuevoPrecioMayoreo, $prodId]);
+                }
+
+                $pdo->prepare("INSERT INTO movimientos_inventario (producto_id, usuario_id, sucursal_id, tipo, cantidad, stock_anterior, stock_nuevo, motivo, proveedor_id) VALUES (?,?,?,'Entrada',?,?,?,?,?)")
+                    ->execute([$prodId, $_SESSION['usuario_id'], $_SESSION['sucursal_id'], $cantidad, $stockAnterior, $stockNuevo, 'Compra a proveedor #'.$compra_id, $proveedor_id]);
+            }
+
+            $pdo->commit();
+            header('Location: compras.php?msg=creado');
+            exit();
+        } catch (\Throwable $e) {
+            $pdo->rollBack();
+            error_log('[Ferreteria/compras] Error al registrar compra: ' . $e->getMessage());
+            $errores[] = 'Error al registrar la compra. Verifica los productos e intenta de nuevo.';
         }
-
-        header('Location: compras.php?msg=creado');
-        exit();
     }
 }
 
 // Listado de compras
-$busqueda = trim($_GET['buscar'] ?? '');
+$busqueda = trim(is_scalar($_GET['buscar'] ?? null) ? (string)$_GET['buscar'] : '');
 $fecha    = $_GET['fecha'] ?? '';
 
 $where  = "WHERE cp.sucursal_id = ?";
@@ -106,9 +265,29 @@ $compras = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
 // Datos para el formulario
 $proveedores = $pdo->query("SELECT proveedor_id, nombre FROM proveedores WHERE activo = 1 ORDER BY nombre ASC")->fetchAll(PDO::FETCH_ASSOC);
-$stmt = $pdo->prepare("SELECT p.producto_id, p.codigo, p.nombre_producto, ss.stock_actual, p.precio_compra FROM productos p INNER JOIN stock_sucursal ss ON ss.producto_id = p.producto_id AND ss.sucursal_id = ? WHERE p.activo = 1 AND ss.activo = 1 ORDER BY p.nombre_producto ASC");
+$stmt = $pdo->prepare("
+    SELECT p.producto_id, p.codigo, p.nombre_producto, p.tipo_venta, ss.stock_actual,
+           p.precio_compra, p.precio_venta, p.precio_mayoreo
+    FROM productos p
+    INNER JOIN stock_sucursal ss ON ss.producto_id = p.producto_id AND ss.sucursal_id = ?
+    WHERE p.activo = 1 AND ss.activo = 1
+    ORDER BY p.nombre_producto ASC
+");
 $stmt->execute([$_SESSION['sucursal_id']]);
 $productos = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+// [FEATURE-COMPRA-PRODUCTOS-POR-PROVEEDOR] (espejo de admin/inventario_compras.php) Se anexa
+// a cada producto la lista de proveedor_id a los que esta ligado, para filtrar en el
+// navegador segun el proveedor elegido -- antes se podia elegir cualquier producto del
+// catalogo sin importar el proveedor seleccionado, aunque no tuvieran ninguna relacion real.
+$provPorProducto = [];
+foreach ($pdo->query("SELECT producto_id, proveedor_id FROM producto_proveedor") as $rPP) {
+    $provPorProducto[(int)$rPP['producto_id']][] = (int)$rPP['proveedor_id'];
+}
+foreach ($productos as &$prodConProv) {
+    $prodConProv['proveedor_ids'] = $provPorProducto[(int)$prodConProv['producto_id']] ?? [];
+}
+unset($prodConProv);
 ?>
 <!DOCTYPE html>
 <html lang="es">
@@ -131,12 +310,13 @@ $productos = $stmt->fetchAll(PDO::FETCH_ASSOC);
     .menu-item:hover { background: #eef8ff; color: #14ace7; }
     .menu-item.active { background: #eef8ff; border-left-color: #14ace7; color: #14ace7; font-weight: 600; }
     .divider { height: 1px; background: #f0f0f0; margin: 6px 8px; }
+    .menu-label { padding: 8px 16px 4px; font-size: 10px; font-weight: 700; color: #14ace7; text-transform: uppercase; letter-spacing: 0.5px; }
     .sidebar-footer { padding: 12px 16px; border-top: 1px solid #f0f0f0; font-size: 11px; color: #bbb; white-space: nowrap; }
     .main { flex: 1; display: flex; flex-direction: column; overflow: hidden; background: #f7f7f7; }
     .topbar { background: #14ace7; color: white; padding: 0 20px; height: 52px; display: flex; align-items: center; justify-content: space-between; flex-shrink: 0; }
     .topbar-left { display: flex; align-items: center; gap: 12px; }
     .topbar h2 { font-size: 15px; font-weight: 600; }
-    .toggle-btn { background: none; border: none; color: white; cursor: pointer; font-size: 20px; padding: 4px 8px; border-radius: 4px; }
+    .toggle-btn { background: none; border: none; color: white; cursor: pointer; font-size: 20px; padding: 4px 8px; border-radius: 4px; display: inline-flex; align-items: center; justify-content: center; }
     .toggle-btn:hover { background: rgba(255,255,255,0.2); }
     .topbar-right { display: flex; align-items: center; gap: 14px; font-size: 13px; }
     .logout-btn { background: rgba(255,255,255,0.2); border: 1px solid rgba(255,255,255,0.4); color: white; padding: 5px 14px; border-radius: 5px; cursor: pointer; font-size: 12px; }
@@ -195,36 +375,75 @@ $productos = $stmt->fetchAll(PDO::FETCH_ASSOC);
     .detalle-modal h3 { font-size: 16px; font-weight: 600; margin: 0 0 16px; }
     .detalle-fila { display: flex; justify-content: space-between; font-size: 13px; color: #555; margin-bottom: 8px; }
     .btn-cerrar-modal { background: #f0f0f0; border: none; padding: 8px 16px; border-radius: 6px; cursor: pointer; font-size: 13px; margin-top: 16px; }
-</style>
+    @media (max-width: 768px) {
+        body { overflow-x: hidden; }
+        .sidebar { position: fixed; top: 0; left: 0; height: 100%; z-index: 300; width: 0; transition: width 0.3s; }
+        .sidebar.collapsed { width: 260px; box-shadow: 4px 0 16px rgba(0,0,0,.15); }
+        .main { width: 100%; }
+        .topbar { padding: 0 12px; height: 48px; }
+        .topbar h2 { font-size: 13px; }
+        .topbar-right { gap: 8px; font-size: 12px; }
+        .topbar-right > span { display: none; }
+        .content { padding: 12px !important; display: block !important; }
+        .content > div + div { margin-top: 12px; }
+        .card { overflow-x: auto; }
+        th, td { padding: 8px 10px; font-size: 12px; }
+        .form-group input, .form-group select, .form-group textarea { font-size: 16px; }
+        .logout-btn { padding: 5px 10px; font-size: 11px; }
+    }
+    </style>
 
 <div class="sidebar" id="sidebar">
     <div class="sidebar-header">
         <h3>Ferretería Aldrete</h3>
-        <p><?= $_SESSION['rol'] ?></p>
+        <p>Inventario</p>
     </div>
     <div class="sidebar-menu">
         <a class="menu-item" href="inicioInventario.php">Inicio</a>
+        <div class="divider"></div>
+
+        <div class="menu-label">Inventario</div>
         <a class="menu-item" href="productos.php">Productos</a>
         <a class="menu-item" href="categorias.php">Categorías</a>
-        <div class="divider"></div>
-        <a class="menu-item" href="entradas.php">Entradas de productos</a>
+        <a class="menu-item" href="unidades.php">Unidades de medida</a>
+        <a class="menu-item" href="entradas.php">Entradas</a>
         <a class="menu-item" href="salidas.php">Salidas y mermas</a>
-        <a class="menu-item" href="historial.php">Historial de movimientos</a>
+        <a class="menu-item" href="historial.php">Movimientos</a>
         <div class="divider"></div>
+
+        <div class="menu-label">Proveedores</div>
         <a class="menu-item" href="proveedores.php">Proveedores</a>
-        <a class="menu-item active" href="compras.php">Compras a proveedor</a>
+        <a class="menu-item active" href="compras.php">Compras</a>
         <div class="divider"></div>
+
+        <div class="menu-label">Más</div>
         <a class="menu-item" href="paquetes.php">Paquetes</a>
         <a class="menu-item" href="transferencias.php">Transferencias</a>
+        <a class="menu-item" href="promociones.php">Promociones</a>
         <a class="menu-item" href="masVendidos.php">Más vendidos</a>
     </div>
     <div class="sidebar-footer">v1.0.0</div>
 </div>
+<script>
+// Restaurar el scroll del sidebar ANTES de que se pinte el resto de la pagina — si se
+// hace hasta el <script> del final, primero se ve el sidebar en 0 y luego "salta" a la
+// posicion guardada, dando sensacion de lag. Aqui corre justo despues del sidebar, antes
+// de que el navegador tenga que parsear el resto del contenido de la pagina.
+(function() {
+    var menu = document.querySelector('.sidebar-menu');
+    if (!menu) return;
+    var saved = sessionStorage.getItem('cajeroInvSidebarScroll');
+    if (saved !== null) menu.scrollTop = parseInt(saved, 10) || 0;
+    menu.addEventListener('scroll', function() {
+        sessionStorage.setItem('cajeroInvSidebarScroll', menu.scrollTop);
+    });
+})();
+</script>
 
 <div class="main">
     <div class="topbar">
         <div class="topbar-left">
-            <button class="toggle-btn" onclick="toggleSidebar()">&#9776;</button>
+            <button class="toggle-btn" onclick="toggleSidebar()"><?= icono('menu') ?></button>
             <h2>Compras a proveedor</h2>
         </div>
         <div class="topbar-right">
@@ -244,7 +463,7 @@ $productos = $stmt->fetchAll(PDO::FETCH_ASSOC);
                 <div class="filtros">
                     <div class="filtro-group">
                         <label>Proveedor</label>
-                        <input type="text" name="buscar" placeholder="Nombre..." value="<?= htmlspecialchars($busqueda) ?>" oninput="filtrarTabla(this.value)">
+                        <input type="text" name="buscar" placeholder="Nombre..." value="<?= htmlspecialchars($busqueda) ?>" oninput="filtrarTabla(this.value)" onkeydown="if(event.key==='Enter'){event.preventDefault();}" data-no-auto>
                     </div>
                     <div class="filtro-group">
                         <label>Fecha</label>
@@ -259,12 +478,11 @@ $productos = $stmt->fetchAll(PDO::FETCH_ASSOC);
                 <?php if (count($compras) > 0): ?>
                 <table>
                     <thead>
-                        <tr><th>#</th><th>Proveedor</th><th>Total</th><th>Usuario</th><th>Fecha</th><th>Notas</th><th></th></tr>
+                        <tr><th>Proveedor</th><th>Total</th><th>Usuario</th><th>Fecha</th><th>Notas</th><th></th></tr>
                     </thead>
                     <tbody id="tablaFiltrable">
                         <?php foreach ($compras as $c): ?>
                         <tr>
-                            <td style="color:#aaa;"><?= $c['compras_proveedor_id'] ?></td>
                             <td><strong><?= htmlspecialchars($c['nombre_proveedor']) ?></strong></td>
                             <td style="font-weight:700;color:#2e7d32;">$<?= number_format($c['total'],2) ?></td>
                             <td style="font-size:12px;"><?= htmlspecialchars($c['usuario']) ?></td>
@@ -300,15 +518,19 @@ $productos = $stmt->fetchAll(PDO::FETCH_ASSOC);
                     </div>
                     <div class="prod-chip" id="proveedorChipCompra">
                         <span id="proveedorChipNombreCompra"></span>
-                        <button type="button" onclick="limpiarProveedorCompra()">✕ Cambiar</button>
+                        <button type="button" onclick="limpiarProveedorCompra()"><?= icono('x') ?> Cambiar</button>
                     </div>
                 </div>
 
                 <div class="form-group">
                     <label>Agregar producto</label>
+                    <!-- [FEATURE-COMPRA-PRODUCTOS-POR-PROVEEDOR] (espejo de admin/inventario_compras.php)
+                         Solo se pueden agregar productos ya relacionados (producto_proveedor) con el
+                         proveedor elegido arriba -- deshabilitado hasta elegir uno. -->
+                    <div id="hintProdCompra" style="font-size:12px;color:#aaa;margin-bottom:6px;">Selecciona primero un proveedor.</div>
                     <div class="agregar-row">
                         <div style="position:relative;">
-                            <input type="text" id="buscarProdCompra" placeholder="Buscar producto..." autocomplete="off"
+                            <input type="text" id="buscarProdCompra" placeholder="Selecciona primero un proveedor..." autocomplete="off" disabled
                                 oninput="filtrarProductosCompra(this.value)">
                             <input type="hidden" id="prodCompraId" value="">
                             <input type="hidden" id="prodCompraNombre" value="">
@@ -329,13 +551,16 @@ $productos = $stmt->fetchAll(PDO::FETCH_ASSOC);
                 </div>
 
                 <form method="POST" id="formCompra">
+                    <!-- [FIX-A1] Token CSRF para proteger el registro de compra -->
+                    <input type="hidden" name="_token" value="<?= htmlspecialchars($_SESSION['csrf_token']) ?>">
                     <input type="hidden" name="proveedor_id" id="inputProveedorId">
                     <input type="hidden" name="items" id="inputItemsCompra">
                     <div class="form-group" style="margin-top:12px;">
                         <label>Notas (opcional)</label>
-                        <input type="text" name="notas" placeholder="Observaciones de la compra...">
+                        <input type="text" name="notas" id="notasCompra" placeholder="Observaciones de la compra..." oninput="guardarEstadoCompra()">
                     </div>
                     <button class="btn-guardar" type="submit" onclick="return prepararCompra()">Registrar compra</button>
+                    <button type="button" onclick="limpiarFormularioCompra()" style="width:100%;margin-top:8px;background:none;border:none;color:#aaa;font-size:12px;cursor:pointer;">Limpiar formulario</button>
                 </form>
             </div>
         </div>
@@ -373,9 +598,41 @@ $productos = $stmt->fetchAll(PDO::FETCH_ASSOC);
 <?php endif; ?>
 
 <script>
+const ICONS = <?= json_encode([
+    'clipboard' => icono('clipboard-list', '', 14),
+]) ?>;
+// [FIX-XSS-NOMBRE] nombre/nombre_producto/codigo vienen del catalogo (lo captura
+// Administrador/Inventario) y se insertaban tal cual en innerHTML — un nombre con
+// "<img src=x onerror=...>" ejecutaba JS con solo escribirlo en el buscador, sin
+// necesidad de dar clic. Mismo criterio que ya usa nuevaVenta.php.
+function esc(str) {
+    return String(str||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+}
 const productosData   = <?= json_encode(array_values($productos)) ?>;
 const proveedoresData = <?= json_encode(array_values($proveedores)) ?>;
-let itemsCompra = [];
+const puedeEditarPrecios = <?= $puedeEditarPrecios ? 'true' : 'false' ?>;
+// [FIX-BORRADOR-COMPRAS] Igual que nuevaVenta.php/ventasPendientes.php: si venimos de
+// registrar la compra con exito (?msg=creado), limpiar el borrador ANTES de restaurarlo.
+(function() {
+    if (new URLSearchParams(window.location.search).get('msg') === 'creado') {
+        localStorage.removeItem('itemsCompraDraft');
+        localStorage.removeItem('compraExtra');
+    }
+})();
+let itemsCompra = (function() {
+    // [FIX-CARRITO-CROSS-SUCURSAL 2026-09-12] (espejo de admin/inventario_compras.php) misma
+    // clave de localStorage compartida en el mismo origen con la version de admin, que SI
+    // puede cambiar de sucursal a medio armado de una compra.
+    try {
+        const miSuc = <?= intval($_SESSION['sucursal_id']) ?>;
+        const sucGuardada = parseInt(localStorage.getItem('itemsCompraDraft_sucursal_id'));
+        if (sucGuardada !== miSuc) return [];
+        const guardado = JSON.parse(localStorage.getItem('itemsCompraDraft'));
+        return Array.isArray(guardado) ? guardado : [];
+    } catch (e) {
+        return [];
+    }
+})();
 
 function normalizar(str) {
     return String(str || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
@@ -395,7 +652,7 @@ function filtrarProveedoresCompra(q) {
     const norm = normalizar(q);
     const matches = proveedoresData.filter(p => normalizar(p.nombre).includes(norm)).slice(0, 20);
     drop.innerHTML = matches.length
-        ? matches.map(p => '<div class="prod-drop-item" onclick="seleccionarProveedorCompra(' + p.proveedor_id + ')"><strong>' + p.nombre + '</strong></div>').join('')
+        ? matches.map(p => '<div class="prod-drop-item" onclick="seleccionarProveedorCompra(' + p.proveedor_id + ')"><strong>' + esc(p.nombre) + '</strong></div>').join('')
         : '<div style="padding:10px 14px;color:#aaa;font-size:13px;">Sin resultados</div>';
     drop.style.display = 'block';
 }
@@ -407,39 +664,163 @@ function seleccionarProveedorCompra(id) {
     document.getElementById('proveedorChipCompra').style.display = 'flex';
     document.getElementById('buscarProveedorCompra').value = '';
     document.getElementById('dropProveedoresCompra').style.display = 'none';
+    actualizarEstadoBusquedaProducto();
+    guardarEstadoCompra();
 }
 function limpiarProveedorCompra() {
+    // [FEATURE-COMPRA-PRODUCTOS-POR-PROVEEDOR] (espejo de admin/inventario_compras.php) Los
+    // productos ya agregados pueden no tener relacion con el proveedor NUEVO -- se avisa y se
+    // vacia la lista en vez de dejar productos "huerfanos" de otro proveedor.
+    if (itemsCompra.length > 0 && !confirm('Cambiar de proveedor vaciará los productos ya agregados (pueden no pertenecer al proveedor nuevo). ¿Continuar?')) return;
+    itemsCompra = [];
+    renderListaCompra();
     document.getElementById('proveedorIdCompra').value = '';
     document.getElementById('proveedorChipCompra').style.display = 'none';
     document.getElementById('buscarProveedorCompra').value = '';
+    actualizarEstadoBusquedaProducto();
+    guardarEstadoCompra();
+}
+
+// [FEATURE-COMPRA-PRODUCTOS-POR-PROVEEDOR] (espejo de admin/inventario_compras.php) Habilita/
+// deshabilita el buscador de "Agregar producto" segun si ya hay un proveedor elegido, y avisa
+// si ese proveedor no tiene NINGUN producto relacionado en el catalogo.
+function actualizarEstadoBusquedaProducto() {
+    const provId = document.getElementById('proveedorIdCompra').value;
+    const inp    = document.getElementById('buscarProdCompra');
+    const hint   = document.getElementById('hintProdCompra');
+    if (!provId) {
+        inp.disabled = true;
+        inp.placeholder = 'Selecciona primero un proveedor...';
+        inp.value = '';
+        hint.textContent = 'Selecciona primero un proveedor.';
+        hint.style.color = '#aaa';
+        return;
+    }
+    const tieneProductos = productosData.some(p => p.proveedor_ids.includes(parseInt(provId, 10)));
+    if (tieneProductos) {
+        inp.disabled = false;
+        inp.placeholder = 'Buscar producto...';
+        hint.textContent = 'Solo se muestran productos relacionados con este proveedor.';
+        hint.style.color = '#aaa';
+    } else {
+        inp.disabled = true;
+        inp.placeholder = 'Este proveedor no tiene productos relacionados...';
+        inp.value = '';
+        hint.textContent = 'Este proveedor no tiene productos relacionados en el catálogo. Agrégaselos desde la ficha del producto (sección Proveedores).';
+        hint.style.color = '#e65100';
+    }
+}
+
+// [FIX-BORRADOR-COMPRAS] Persistencia del proveedor seleccionado — mismo patrón que
+// guardarEstadoVenta() en nuevaVenta.php (los productos ya se guardan en renderListaCompra()).
+function guardarEstadoCompra() {
+    const extra = {
+        proveedorId:     document.getElementById('proveedorIdCompra')?.value || '',
+        proveedorNombre: document.getElementById('proveedorChipNombreCompra')?.textContent || '',
+        notas:           document.getElementById('notasCompra')?.value || ''
+    };
+    localStorage.setItem('compraExtra', JSON.stringify(extra));
+}
+
+// [FIX-BORRADOR-COMPRAS] Botón "Limpiar formulario" — reinicia lista, proveedor y notas
+// por si el usuario quiere empezar de cero sin recargar la página.
+function limpiarFormularioCompra() {
+    if (itemsCompra.length > 0 && !confirm('¿Reiniciar el formulario? Se perderán los productos agregados.')) return;
+    itemsCompra = [];
+    renderListaCompra();
+    document.getElementById('notasCompra').value = '';
+    limpiarProveedorCompra();
+    document.getElementById('buscarProdCompra')?.focus();
 }
 
 // ── Autocomplete de producto en compra ──────────────────────────────────────
+let _cantRapidaCompra = null;   // [FEATURE-BUSQUEDA-CODIGO] cantidad escrita como "4*codigo" (null = busqueda normal)
 function filtrarProductosCompra(q) {
     const drop = document.getElementById('dropProdCompra');
     if (!q.trim()) { drop.style.display = 'none'; return; }
+    // [FEATURE-COMPRA-PRODUCTOS-POR-PROVEEDOR] (espejo de admin/inventario_compras.php) Solo
+    // ofrecer productos ligados (producto_proveedor) al proveedor ya seleccionado.
+    const provId = parseInt(document.getElementById('proveedorIdCompra').value, 10);
+    if (!provId) { drop.style.display = 'none'; return; }
     const norm = normalizar(q);
-    const matches = productosData.filter(p =>
-        normalizar(p.nombre_producto).includes(norm) || normalizar(p.codigo).includes(norm)
-    ).slice(0, 25);
-    drop.innerHTML = matches.length
+    // [FEATURE-BUSQUEDA-CODIGO] ordenado por relevancia: codigo exacto primero (ver includes/busqueda_productos.js)
+    // "4*codigo": se busca por el codigo y la cantidad se precarga al elegir el producto.
+    const delProveedor = productosData.filter(p => p.proveedor_ids.includes(provId));
+    let qBusqueda = q;
+    _cantRapidaCompra = null;
+    const rapido = BusquedaProductos.parsearCantidadPorCodigo(q);
+    if (rapido && !BusquedaProductos.buscarExacto(delProveedor, q.trim(), p => p.codigo)) {
+        _cantRapidaCompra = rapido.cantidad;
+        qBusqueda = rapido.codigo;
+    }
+    const matches = BusquedaProductos.ordenar(delProveedor, qBusqueda, p => p.codigo, p => p.nombre_producto).slice(0, 25);
+    drop.innerHTML = (_cantRapidaCompra ? BusquedaProductos.htmlAvisoCantidad(_cantRapidaCompra) : '') + (matches.length
         ? matches.map(p =>
             '<div class="prod-drop-item" onclick="seleccionarProdCompra(' + p.producto_id + ')">'
-            + '<div><strong>' + p.nombre_producto + '</strong><span style="color:#aaa;font-size:11px;"> · ' + p.codigo + '</span></div>'
+            + '<div><strong>' + esc(p.nombre_producto) + '</strong><span style="color:#aaa;font-size:11px;"> · ' + esc(p.codigo) + '</span></div>'
             + '<span style="font-size:12px;color:#888;">$' + parseFloat(p.precio_compra || 0).toFixed(2) + '</span>'
             + '</div>').join('')
-        : '<div style="padding:10px 14px;color:#aaa;font-size:13px;">Sin resultados</div>';
+        : '<div style="padding:10px 14px;color:#aaa;font-size:13px;">Sin resultados</div>');
     drop.style.display = 'block';
 }
 function seleccionarProdCompra(id) {
     const p = productosData.find(x => x.producto_id == id);
     if (!p) return;
-    document.getElementById('prodCompraId').value     = id;
-    document.getElementById('prodCompraNombre').value = p.nombre_producto;
-    document.getElementById('buscarProdCompra').value = p.nombre_producto;
-    document.getElementById('precioCompra').value     = p.precio_compra || '';
+    document.getElementById('prodCompraId').value        = id;
+    document.getElementById('prodCompraNombre').value    = p.nombre_producto;
+    document.getElementById('buscarProdCompra').value    = p.nombre_producto;
+    document.getElementById('precioCompra').value        = p.precio_compra || '';
     document.getElementById('dropProdCompra').style.display = 'none';
+    // [FEATURE-BUSQUEDA-CODIGO] cantidad pedida con "4*codigo": se precarga (agregarProdCompra valida enteros)
+    if (_cantRapidaCompra) { document.getElementById('cantCompra').value = _cantRapidaCompra; _cantRapidaCompra = null; }
     document.getElementById('cantCompra').focus();
+}
+
+// [FEATURE-BUSQUEDA-CODIGO] Captura rapida con Enter en el buscador: "4*codigo" agrega 4 piezas de ese producto
+// a la compra (con el precio de compra que ya tiene); un codigo exacto solo elige el producto. Solo entre los
+// productos ligados al proveedor elegido. Si hay un resultado resaltado con las flechas, Enter lo elige.
+document.getElementById('buscarProdCompra').addEventListener('keydown', function(e) {
+    if (e.key !== 'Enter') return;
+    if (BusquedaProductos.hayResaltado(document.getElementById('dropProdCompra'))) return;
+    const val = this.value.trim();
+    if (!val) return;
+    const provId = parseInt(document.getElementById('proveedorIdCompra').value, 10);
+    if (!provId) return;
+    const lista = productosData.filter(p => p.proveedor_ids.includes(provId));
+    const r = BusquedaProductos.resolverRapido(val, c => BusquedaProductos.buscarExacto(lista, c, p => p.codigo));
+    if (!r) return;                       // no es un codigo exacto ni cantidad*codigo: todo como siempre
+    e.preventDefault();
+    if (r.noExiste) {
+        BusquedaProductos.aviso('No hay ningún producto con el código "' + r.noExiste + '" ligado a este proveedor.', true, 4000);
+        return;
+    }
+    const p = r.item;
+    seleccionarProdCompra(p.producto_id);
+    if (!r.explicita) return;             // codigo exacto sin cantidad: se elige el producto y se captura la cantidad
+    document.getElementById('cantCompra').value = r.cantidad;
+    if (parseFloat(document.getElementById('precioCompra').value) > 0) {
+        agregarProdCompra();              // valida enteros; si el producto ya estaba pide confirmar la suma
+        // Si se agrego (agregarProdCompra limpia prodCompraId), el cursor vuelve al buscador para capturar el
+        // siguiente codigo; seleccionarProdCompra lo habia mandado a la cantidad. Si no se agrego, se queda ahi.
+        if (!document.getElementById('prodCompraId').value) document.getElementById('buscarProdCompra').focus();
+    } else {
+        BusquedaProductos.aviso('Falta el precio de compra de "' + p.nombre_producto + '": captúralo y presiona +.', true, 4500);
+        document.getElementById('precioCompra').focus();
+    }
+});
+
+function calcularNuevosPrecios(prod, nuevoPrecioCompra) {
+    const compraViejo   = parseFloat(prod.precio_compra || 0);
+    const ventaViejo    = parseFloat(prod.precio_venta || 0);
+    const mayoreoViejo  = parseFloat(prod.precio_mayoreo || 0);
+    if (compraViejo <= 0) return { venta: ventaViejo, mayoreo: mayoreoViejo };
+    const margenVenta   = (ventaViejo - compraViejo) / compraViejo;
+    const margenMayoreo = mayoreoViejo > 0 ? (mayoreoViejo - compraViejo) / compraViejo : 0;
+    return {
+        venta:   Math.round(nuevoPrecioCompra * (1 + margenVenta) * 100) / 100,
+        mayoreo: mayoreoViejo > 0 ? Math.round(nuevoPrecioCompra * (1 + margenMayoreo) * 100) / 100 : 0,
+        margenPct: Math.round(margenVenta * 10000) / 100
+    };
 }
 
 function agregarProdCompra() {
@@ -450,9 +831,40 @@ function agregarProdCompra() {
 
     if (!id || cant <= 0 || precio <= 0) { alert('Completa producto, cantidad y precio.'); return; }
 
+    const prod = productosData.find(x => x.producto_id == id);
+    // [FIX-CANT-ENTERA-COMPRA] (portado de admin/inventario_compras.php): esta validación ya
+    // existía solo en el servidor -- se dejaba agregar el producto a la lista y hasta enviar
+    // toda la compra se enteraba el usuario de que la cantidad debía ser entera. Ahora se
+    // valida aquí, al momento de dar clic en "+", para no dejar agregar nada hasta que los
+    // campos sean correctos.
+    if (prod && prod.tipo_venta !== 'Suelto' && !Number.isInteger(cant)) {
+        alert('"' + nombre + '" se maneja por unidad; la cantidad debe ser un número entero.');
+        return;
+    }
+    // [AUTOFIX] BUG-05: Alertar visiblemente cuando el producto ya está en la compra (antes se sumaba en silencio)
     const existe = itemsCompra.find(i => i.producto_id == id);
-    if (existe) { existe.cantidad += cant; }
-    else { itemsCompra.push({ producto_id: parseInt(id), nombre, cantidad: cant, precio_unitario: precio }); }
+    if (existe) {
+        const nuevaCant = existe.cantidad + cant;
+        if (!confirm(
+            '"' + nombre + '" ya está en la lista.\n' +
+            'Cantidad actual: ' + existe.cantidad + '\n' +
+            'Se agregará: ' + cant + '\n' +
+            'Nueva cantidad total: ' + nuevaCant + '\n\n' +
+            '¿Confirmar y sumar?'
+        )) return;
+        existe.cantidad = nuevaCant;
+        existe.precio_unitario = precio;
+        existe.prod_data = prod;
+    } else {
+        itemsCompra.push({
+            producto_id:    parseInt(id),
+            nombre,
+            cantidad:       cant,
+            precio_unitario: precio,
+            actualizar_precio: false,
+            prod_data:      prod
+        });
+    }
 
     document.getElementById('prodCompraId').value     = '';
     document.getElementById('prodCompraNombre').value = '';
@@ -463,6 +875,8 @@ function agregarProdCompra() {
 }
 
 function renderListaCompra() {
+    // [FIX-BORRADOR-COMPRAS] Persistir la lista en cada render, igual que nuevaVenta.php.
+    localStorage.setItem('itemsCompraDraft', JSON.stringify(itemsCompra)); localStorage.setItem('itemsCompraDraft_sucursal_id', String(<?= intval($_SESSION['sucursal_id']) ?>));
     const div = document.getElementById('listaCompra');
     const tot = document.getElementById('totalCompra');
     if (!itemsCompra.length) {
@@ -472,21 +886,63 @@ function renderListaCompra() {
     }
     let total = 0;
     div.innerHTML = itemsCompra.map(function(i, idx) {
-        const sub = i.cantidad * i.precio_unitario;
+        const sub    = i.cantidad * i.precio_unitario;
         total += sub;
-        return '<div class="compra-item">'
-            + '<div><div style="font-size:13px;">' + i.nombre + '</div>'
-            + '<div style="font-size:11px;color:#aaa;">' + i.cantidad + ' × $' + i.precio_unitario.toFixed(2) + '</div></div>'
-            + '<div style="display:flex;align-items:center;gap:10px;">'
+        const prod   = i.prod_data || {};
+        const compraViejo = parseFloat(prod.precio_compra || 0);
+        const precioChanged = compraViejo > 0 && Math.abs(i.precio_unitario - compraViejo) > 0.001;
+        // [FIX-PRECIO-SOLO-SUBE] (portado de admin/inventario_compras.php): el checkbox
+        // "Actualizar precios en inventario" solo tiene sentido cuando el precio de compra
+        // SUBIÓ -- si es igual o menor, no hay margen que recalcular hacia arriba y mostrar la
+        // opción solo invita a bajar precios de venta por error. Si el precio ya no cumple esto
+        // (p. ej. se editó después de haber marcado el checkbox), se desmarca aquí mismo para
+        // no enviar un "actualizar_precio" invisible.
+        const precioSubio = compraViejo > 0 && (i.precio_unitario - compraViejo) > 0.001;
+        if (!precioSubio) i.actualizar_precio = false;
+        const nuevos = calcularNuevosPrecios(prod, i.precio_unitario);
+
+        const checkboxPrecioHTML = (puedeEditarPrecios && precioSubio)
+            ? '<label style="font-size:11px;color:#e65100;display:flex;align-items:center;gap:4px;margin-top:4px;cursor:pointer;">'
+                + '<input type="checkbox" ' + (i.actualizar_precio ? 'checked' : '') + ' onchange="toggleActualizarPrecio(' + idx + ',this.checked)" style="width:auto;margin:0;">'
+                + 'Actualizar precios en inventario'
+                + '</label>'
+            : '';
+
+        let previewHTML = '';
+        if (i.actualizar_precio && precioChanged) {
+            previewHTML = '<div style="margin-top:6px;background:#fff8e1;border:1px solid #ffe082;border-radius:5px;padding:6px 10px;font-size:11px;color:#555;">'
+                + '<div style="font-weight:700;color:#e65100;margin-bottom:4px;">' + ICONS.clipboard + ' Actualización de precios (margen ' + nuevos.margenPct + '%)</div>'
+                + '<div>Precio compra: <s style="color:#aaa;">$' + compraViejo.toFixed(2) + '</s> → <strong>$' + i.precio_unitario.toFixed(2) + '</strong></div>'
+                + '<div>Precio venta: <s style="color:#aaa;">$' + parseFloat(prod.precio_venta||0).toFixed(2) + '</s> → <strong style="color:#2e7d32;">$' + nuevos.venta.toFixed(2) + '</strong></div>'
+                + (parseFloat(prod.precio_mayoreo||0) > 0
+                    ? '<div>Precio mayoreo: <s style="color:#aaa;">$' + parseFloat(prod.precio_mayoreo||0).toFixed(2) + '</s> → <strong style="color:#2e7d32;">$' + nuevos.mayoreo.toFixed(2) + '</strong></div>'
+                    : '')
+                + '</div>';
+        } else if (i.actualizar_precio && !precioChanged) {
+            previewHTML = '<div style="margin-top:4px;font-size:11px;color:#aaa;">El precio no cambió, no se actualizará.</div>';
+        }
+
+        return '<div class="compra-item" style="flex-direction:column;align-items:stretch;">'
+            + '<div style="display:flex;justify-content:space-between;align-items:center;">'
+            + '<div style="flex:1;">'
+            + '<div style="font-size:13px;font-weight:600;">' + esc(i.nombre) + '</div>'
+            + '<div style="font-size:11px;color:#aaa;">' + i.cantidad + ' × $' + i.precio_unitario.toFixed(2)
+            + (precioChanged ? ' <span style="color:#e65100;">(antes $' + compraViejo.toFixed(2) + ')</span>' : '') + '</div>'
+            + checkboxPrecioHTML
+            + '</div>'
+            + '<div style="display:flex;align-items:center;gap:10px;margin-left:12px;">'
             + '<span style="font-weight:700;">$' + sub.toFixed(2) + '</span>'
             + '<button class="btn-quitar" onclick="quitarProdCompra(' + idx + ')">×</button>'
-            + '</div></div>';
+            + '</div></div>'
+            + previewHTML
+            + '</div>';
     }).join('');
     document.getElementById('totalCompraValor').textContent = '$' + total.toFixed(2);
     tot.style.display = 'flex';
 }
 
 function quitarProdCompra(i) { itemsCompra.splice(i, 1); renderListaCompra(); }
+function toggleActualizarPrecio(idx, val) { itemsCompra[idx].actualizar_precio = val; localStorage.setItem('itemsCompraDraft', JSON.stringify(itemsCompra)); localStorage.setItem('itemsCompraDraft_sucursal_id', String(<?= intval($_SESSION['sucursal_id']) ?>)); }
 
 function prepararCompra() {
     const prov = document.getElementById('proveedorIdCompra').value;
@@ -503,8 +959,39 @@ document.addEventListener('click', function(e) {
         document.getElementById('dropProdCompra').style.display = 'none';
     }
 });
+
+// [FIX-BORRADOR-COMPRAS] Restaurar productos/proveedor en curso, mismo patrón que
+// restaurarEstadoVenta() en nuevaVenta.php. Se lee "extra" ANTES de renderListaCompra() por
+// si acaso esa función llegara a disparar algun guardado propio en el futuro.
+(function restaurarEstadoCompra() {
+    let extra = null;
+    try { extra = JSON.parse(localStorage.getItem('compraExtra')); } catch (e) {}
+
+    renderListaCompra();
+
+    if (extra && extra.proveedorId && proveedoresData.find(p => p.proveedor_id == extra.proveedorId)) {
+        seleccionarProveedorCompra(parseInt(extra.proveedorId, 10));
+    }
+    if (extra && extra.notas) document.getElementById('notasCompra').value = extra.notas;
+})();
+</script>
+<script src="../includes/busqueda_productos.js"></script>
+<script src="../includes/dropdown_keynav.js"></script>
+<script>
+// [FEATURE-DROPDOWN-KEYNAV] Navegar los resultados de búsqueda con flechas y Enter.
+attachDropdownKeyNav(
+    document.getElementById('buscarProveedorCompra'),
+    document.getElementById('dropProveedoresCompra'),
+    function () { document.getElementById('dropProveedoresCompra').style.display = 'none'; }
+);
+attachDropdownKeyNav(
+    document.getElementById('buscarProdCompra'),
+    document.getElementById('dropProdCompra'),
+    function () { document.getElementById('dropProdCompra').style.display = 'none'; }
+);
 </script>
 <script src="../includes/auto_filter.js"></script>
+<script src="../includes/seleccionar_cantidad.js"></script>
+<script src="../includes/anti_doble_envio.js"></script>
 </body>
 </html>
-

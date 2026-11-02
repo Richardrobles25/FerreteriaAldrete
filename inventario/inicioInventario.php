@@ -5,6 +5,8 @@ session_start();
 require_once '../includes/auth.php';
 require_once '../config/database.php';
 require_once '../includes/topbar_info.php';
+require_once '../includes/icons.php';
+require_once '../includes/transferencias_lib.php';   // agrupar pedidos de transferencia (folio) y dar formato a cantidades
 verificarSesion();
 verificarRol(['Administrador', 'Inventario', 'Inventario/Cajero']);
 
@@ -49,7 +51,6 @@ $movimientos = $stmtMov->fetchAll(PDO::FETCH_ASSOC);
 // Notificaciones de transferencias
 $mySuc = $_SESSION['sucursal_id'];
 
-// Solicitudes pendientes donde YO soy el ORIGEN (tengo los productos, debo aprobar)
 $stmt = $pdo->prepare("
     SELECT t.transferencias_id, t.cantidad,
            COALESCE(p.nombre_producto,'?') AS nombre_producto,
@@ -66,15 +67,49 @@ $stmt->execute([$mySuc, $mySuc]);
 $solicitudesPendientes = $stmt->fetchAll(PDO::FETCH_ASSOC);
 $transfParaAprobar = count($solicitudesPendientes);
 
-$stmt = $pdo->prepare("SELECT COUNT(*) FROM transferencias WHERE sucursal_origen_id = ? AND estado = 'Aprobada'");
-$stmt->execute([$mySuc]);
-$transfParaEnviar = intval($stmt->fetchColumn());
+// [FEATURE-ENVIO-DIRECTO] Las alertas de transferencias se cuentan por PEDIDO (todas las filas con el mismo folio), no por producto.
+// Los envios directos (el origen manda sin que el destino autorice nada) avisan en el inicio de las dos sucursales:
+//   - origen : "listos para enviar" mientras estan en preparacion (Aprobada) hasta que se marcan enviados;
+//   - destino: "en preparacion" (aviso, aun no sale) y despues "en camino" (hay que confirmar la recepcion).
+$notifPedidos = function (string $where, array $params) use ($pdo) {
+    $st = $pdo->prepare("
+        SELECT t.transferencias_id, t.folio, t.folio_periodo, t.tipo_pedido, t.cantidad, t.created_at,
+               t.sucursal_origen_id, t.sucursal_destino_id, t.usuario_solicita_id,
+               COALESCE(p.nombre_producto,'?') AS nombre_producto,
+               so.nombre AS sucursal_origen, sd.nombre AS sucursal_destino
+        FROM transferencias t
+        LEFT JOIN productos p ON t.producto_id = p.producto_id
+        JOIN sucursales so ON t.sucursal_origen_id = so.sucursal_id
+        JOIN sucursales sd ON t.sucursal_destino_id = sd.sucursal_id
+        WHERE $where
+        ORDER BY t.created_at ASC, t.transferencias_id ASC
+    ");
+    $st->execute($params);
+    return transfAgruparPedidos($st->fetchAll(PDO::FETCH_ASSOC));
+};
+$pedidosPorEnviar    = $notifPedidos("t.sucursal_origen_id = ? AND t.estado = 'Aprobada'", [$mySuc]);
+$transfParaEnviar    = count($pedidosPorEnviar);
+$pedidosEnCamino     = $notifPedidos("t.sucursal_destino_id = ? AND t.estado = 'En tránsito'", [$mySuc]);
+$transfParaRecibir   = count($pedidosEnCamino);
+// Envios directos que otra sucursal esta preparando para mi (solo aviso: aun no salen, no hay nada que hacer todavia).
+$pedidosPreparandose = $notifPedidos("t.sucursal_destino_id = ? AND t.estado = 'Aprobada' AND t.tipo_pedido = 'Directo'", [$mySuc]);
 
-$stmt = $pdo->prepare("SELECT COUNT(*) FROM transferencias WHERE sucursal_destino_id = ? AND estado = 'En tránsito'");
-$stmt->execute([$mySuc]);
-$transfParaRecibir = intval($stmt->fetchColumn());
+// Transferencias con cantidad modificada por origen que esperan confirmación del destino (mi sucursal)
+$stmtMod = $pdo->prepare("
+    SELECT t.transferencias_id, t.cantidad,
+           COALESCE(p.nombre_producto,'?') AS nombre_producto,
+           so.nombre AS sucursal_origen
+    FROM transferencias t
+    LEFT JOIN productos p ON t.producto_id = p.producto_id
+    JOIN sucursales so ON t.sucursal_origen_id = so.sucursal_id
+    WHERE t.sucursal_destino_id = ? AND t.estado = 'Modificada'
+    ORDER BY t.created_at ASC LIMIT 5
+");
+$stmtMod->execute([$mySuc]);
+$transfModificadas    = $stmtMod->fetchAll(PDO::FETCH_ASSOC);
+$transfParaConfirmar  = count($transfModificadas);
 
-$totalTransfAlertas = $transfParaAprobar + $transfParaEnviar + $transfParaRecibir;
+$totalTransfAlertas = $transfParaAprobar + $transfParaEnviar + $transfParaRecibir + $transfParaConfirmar;
 
 // Últimas compras a proveedor
 $stmtCompras = $pdo->prepare("
@@ -108,6 +143,7 @@ $ultimasCompras = $stmtCompras->fetchAll(PDO::FETCH_ASSOC);
     .menu-item { display: block; padding: 10px 16px; font-size: 13px; color: #555; cursor: pointer; border-left: 3px solid transparent; text-decoration: none; transition: all 0.15s; white-space: nowrap; }
     .menu-item:hover { background: #eef8ff; color: #14ace7; }
     .menu-item.active { background: #eef8ff; border-left-color: #14ace7; color: #14ace7; font-weight: 600; }
+    .menu-label { padding: 8px 16px 4px; font-size: 10px; color: #14ace7; font-weight: 700; text-transform: uppercase; letter-spacing: 0.8px; }
     .divider { height: 1px; background: #f0f0f0; margin: 6px 8px; }
     .sidebar-footer { padding: 12px 16px; border-top: 1px solid #f0f0f0; font-size: 11px; color: #bbb; white-space: nowrap; }
     .main { flex: 1; display: flex; flex-direction: column; overflow: hidden; background: #f7f7f7; }
@@ -129,12 +165,17 @@ $ultimasCompras = $stmtCompras->fetchAll(PDO::FETCH_ASSOC);
     .alerta-nombre { color: #333; font-weight: 500; }
     .alerta-stock-val { color: #c0392b; font-weight: 700; font-size: 12px; }
     .alerta-minimo { color: #aaa; font-size: 11px; margin-left: 6px; }
-    .notif-transf { background: #e3f2fd; border: 1px solid #bbdefb; border-radius: 8px; padding: 12px 18px; margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center; font-size: 13px; color: #1565c0; }
-    .notif-transf a { color: #1565c0; font-weight: 700; text-decoration: none; }
+    .notif-transf { background: #e3f2fd; border: 1px solid #bbdefb; border-radius: 8px; padding: 12px 18px; margin-bottom: 12px; display: flex; justify-content: space-between; align-items: flex-start; font-size: 13px; color: #1565c0; }
+    .notif-transf a { color: #1565c0; font-weight: 700; text-decoration: none; white-space: nowrap; margin-left: 16px; }
     .notif-transf-enviar { background: #e8f5e9; border: 1px solid #c8e6c9; border-radius: 8px; padding: 12px 18px; margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center; font-size: 13px; color: #2e7d32; }
     .notif-transf-enviar a { color: #2e7d32; font-weight: 700; text-decoration: none; }
     .notif-transf-recibir { background: #f3e5f5; border: 1px solid #e1bee7; border-radius: 8px; padding: 12px 18px; margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center; font-size: 13px; color: #6a1b9a; }
     .notif-transf-recibir a { color: #6a1b9a; font-weight: 700; text-decoration: none; }
+    .notif-transf-aviso { background: #f1f4f7; border: 1px solid #dde3e9; border-radius: 8px; padding: 12px 18px; margin-bottom: 12px; display: flex; justify-content: space-between; font-size: 13px; color: #4a5560; }
+    .notif-transf-aviso a { color: #4a5560; font-weight: 700; text-decoration: none; }
+    .notif-tag { display: inline-block; margin-left: 6px; padding: 1px 8px; border-radius: 99px; background: #fff3e0; color: #c25b00; font-size: 10.5px; font-weight: 700; }
+    .notif-transf-modificada { background: #e8eaf6; border: 1px solid #c5cae9; border-radius: 8px; padding: 12px 18px; margin-bottom: 12px; display: flex; justify-content: space-between; align-items: flex-start; font-size: 13px; color: #283593; }
+    .notif-transf-modificada a { color: #283593; font-weight: 700; text-decoration: none; white-space: nowrap; margin-left: 16px; }
     .stats { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px,1fr)); gap: 14px; margin-bottom: 20px; }
     .stat { background: white; border-radius: 8px; padding: 16px; border: 0.5px solid #e8e8e8; border-top: 3px solid #14ace7; }
     .stat p { font-size: 11px; color: #999; margin: 0 0 6px; text-transform: uppercase; letter-spacing: 0.5px; }
@@ -162,22 +203,30 @@ $ultimasCompras = $stmtCompras->fetchAll(PDO::FETCH_ASSOC);
 <div class="sidebar" id="sidebar">
     <div class="sidebar-header">
         <h3>Ferretería Aldrete</h3>
-        <p><?= $_SESSION['rol'] ?></p>
+        <p>Inventario</p>
     </div>
     <div class="sidebar-menu">
         <a class="menu-item active" href="inicioInventario.php">Inicio</a>
+        <div class="divider"></div>
+
+        <div class="menu-label">Inventario</div>
         <a class="menu-item" href="productos.php">Productos</a>
         <a class="menu-item" href="categorias.php">Categorías</a>
-        <div class="divider"></div>
-        <a class="menu-item" href="entradas.php">Entradas de productos</a>
+        <a class="menu-item" href="unidades.php">Unidades de medida</a>
+        <a class="menu-item" href="entradas.php">Entradas</a>
         <a class="menu-item" href="salidas.php">Salidas y mermas</a>
-        <a class="menu-item" href="historialMovimientos.php">Historial de movimientos</a>
+        <a class="menu-item" href="historial.php">Movimientos</a>
         <div class="divider"></div>
+
+        <div class="menu-label">Proveedores</div>
         <a class="menu-item" href="proveedores.php">Proveedores</a>
-        <a class="menu-item" href="compras.php">Compras a proveedor</a>
+        <a class="menu-item" href="compras.php">Compras</a>
         <div class="divider"></div>
+
+        <div class="menu-label">Más</div>
         <a class="menu-item" href="paquetes.php">Paquetes</a>
         <a class="menu-item" href="transferencias.php">Transferencias <?= $totalTransfAlertas>0?"({$totalTransfAlertas})":'' ?></a>
+        <a class="menu-item" href="promociones.php">Promociones</a>
         <a class="menu-item" href="masVendidos.php">Más vendidos</a>
     </div>
     <div class="sidebar-footer">v1.0.0</div>
@@ -226,7 +275,7 @@ $ultimasCompras = $stmtCompras->fetchAll(PDO::FETCH_ASSOC);
         <?php if ($transfParaAprobar > 0): ?>
         <div class="notif-transf">
             <div>
-                <div>&#128230; <strong><?= $transfParaAprobar ?></strong> solicitud(es) de productos esperando tu aprobacion:</div>
+                <div><?= icono('package') ?> <strong><?= $transfParaAprobar ?></strong> solicitud(es) de productos esperando tu aprobacion:</div>
                 <?php foreach ($solicitudesPendientes as $sp): ?>
                 <div style="font-size:12px;margin-top:5px;padding-left:6px;">
                     &bull; <strong><?= htmlspecialchars($sp['nombre_producto']) ?></strong>
@@ -236,19 +285,65 @@ $ultimasCompras = $stmtCompras->fetchAll(PDO::FETCH_ASSOC);
                 </div>
                 <?php endforeach; ?>
             </div>
-            <a href="transferencias.php" style="margin-left:16px;white-space:nowrap;">Ver</a>
+            <a href="transferencias.php">Ver</a>
         </div>
         <?php endif; ?>
+        <?php
+        // Pinta un pedido de las alertas: folio, la otra sucursal, etiqueta de envio directo y los primeros productos.
+        $lineaPedidoNotif = function (array $pc, string $otraSucursal) {
+            $f0 = $pc['filas'][0];
+            $esDirNotif = (($f0['tipo_pedido'] ?? 'Solicitud') === 'Directo');
+            $nombresNotif = array_map(fn($f) => htmlspecialchars($f['nombre_producto']) . ' &times; ' . transfFmtCant($f['cantidad']), array_slice($pc['filas'], 0, 3)); ?>
+                <div style="font-size:12px;margin-top:6px;padding-left:6px;">
+                    &bull; <strong><?= $pc['folio'] !== null ? 'Folio ' . htmlspecialchars($pc['folio']) : '#' . intval($f0['transferencias_id']) ?></strong>
+                    <span style="opacity:.65;"><?= $otraSucursal === 'destino' ? '(para: ' . htmlspecialchars($f0['sucursal_destino']) . ')' : '(envia: ' . htmlspecialchars($f0['sucursal_origen']) . ')' ?></span>
+                    <?php if ($esDirNotif): ?><span class="notif-tag">Envío directo &mdash; no necesita autorización</span><?php endif; ?>
+                    <div style="opacity:.85;padding-left:12px;"><?= implode(', ', $nombresNotif) ?><?= count($pc['filas']) > 3 ? ' <span style="opacity:.7;">y ' . (count($pc['filas']) - 3) . ' más</span>' : '' ?></div>
+                </div>
+        <?php }; ?>
         <?php if ($transfParaEnviar > 0): ?>
-        <div class="notif-transf-enviar">
-            <span>✅ Tienes <strong><?= $transfParaEnviar ?></strong> transferencia(s) aprobada(s) listas para enviar.</span>
-            <a href="transferencias.php">Ver transferencias</a>
+        <div class="notif-transf-enviar" style="align-items:flex-start;">
+            <div>
+                <div><?= icono('circle-check-big') ?> Tienes <strong><?= $transfParaEnviar ?></strong> pedido(s) listos para enviar. Cuando salgan con el repartidor, márcalos como enviados:</div>
+                <?php foreach (array_slice($pedidosPorEnviar, 0, 5) as $pc) { $lineaPedidoNotif($pc, 'destino'); } ?>
+                <?php if ($transfParaEnviar > 5): ?><div style="font-size:12px;margin-top:6px;padding-left:6px;opacity:.75;">y <?= $transfParaEnviar - 5 ?> pedido(s) más.</div><?php endif; ?>
+            </div>
+            <a href="transferencias.php" style="white-space:nowrap;margin-left:16px;">Ver transferencias</a>
         </div>
         <?php endif; ?>
         <?php if ($transfParaRecibir > 0): ?>
-        <div class="notif-transf-recibir">
-            <span>🚚 Tienes <strong><?= $transfParaRecibir ?></strong> transferencia(s) en camino. Confirma la recepción.</span>
-            <a href="transferencias.php">Ver transferencias</a>
+        <div class="notif-transf-recibir" style="align-items:flex-start;">
+            <div>
+                <div><?= icono('truck') ?> Tienes <strong><?= $transfParaRecibir ?></strong> pedido(s) en camino. Confirma la recepcion cuando lleguen:</div>
+                <?php foreach (array_slice($pedidosEnCamino, 0, 5) as $pc) { $lineaPedidoNotif($pc, 'origen'); } ?>
+                <?php if ($transfParaRecibir > 5): ?><div style="font-size:12px;margin-top:6px;padding-left:6px;opacity:.75;">y <?= $transfParaRecibir - 5 ?> pedido(s) más.</div><?php endif; ?>
+            </div>
+            <a href="transferencias.php" style="white-space:nowrap;margin-left:16px;">Confirmar recepción</a>
+        </div>
+        <?php endif; ?>
+        <?php if (count($pedidosPreparandose) > 0): ?>
+        <div class="notif-transf-aviso" style="align-items:flex-start;">
+            <div>
+                <div><?= icono('package') ?> <strong><?= count($pedidosPreparandose) ?></strong> envío(s) directo(s) se están preparando para tu sucursal (todavía no salen):</div>
+                <?php foreach (array_slice($pedidosPreparandose, 0, 5) as $pc) { $lineaPedidoNotif($pc, 'origen'); } ?>
+                <?php if (count($pedidosPreparandose) > 5): ?><div style="font-size:12px;margin-top:6px;padding-left:6px;opacity:.75;">y <?= count($pedidosPreparandose) - 5 ?> más.</div><?php endif; ?>
+            </div>
+            <a href="transferencias.php" style="white-space:nowrap;margin-left:16px;">Ver</a>
+        </div>
+        <?php endif; ?>
+        <?php if ($transfParaConfirmar > 0): ?>
+        <div class="notif-transf-modificada">
+            <div>
+                <div><?= icono('pencil') ?> <strong><?= $transfParaConfirmar ?></strong> transferencia(s) con cantidad modificada esperan tu confirmacion:</div>
+                <?php foreach ($transfModificadas as $tm): ?>
+                <div style="font-size:12px;margin-top:5px;padding-left:6px;">
+                    &bull; <strong><?= htmlspecialchars($tm['nombre_producto']) ?></strong>
+                    &times; <?= number_format($tm['cantidad'], 2) ?>
+                    <span style="opacity:.65;">(envia: <?= htmlspecialchars($tm['sucursal_origen']) ?>)</span>
+                </div>
+                <?php endforeach; ?>
+            </div>
+            <a href="transferencias.php">Revisar</a>
         </div>
         <?php endif; ?>
 
@@ -309,7 +404,7 @@ $ultimasCompras = $stmtCompras->fetchAll(PDO::FETCH_ASSOC);
             <div class="tabla">
                 <div class="tabla-header">
                     <span>Últimos movimientos</span>
-                    <a href="historialMovimientos.php">Ver todos</a>
+                    <a href="historial.php">Ver todos</a>
                 </div>
                 <?php if (count($movimientos) > 0): ?>
                     <?php foreach ($movimientos as $m): ?>

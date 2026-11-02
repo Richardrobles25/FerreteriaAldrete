@@ -1,16 +1,23 @@
-﻿<?php
+<?php
 ini_set('session.cookie_httponly', '1');
 ini_set('session.cookie_samesite', 'Lax');
 session_start();
 require_once '../includes/auth.php';
+require_once '../includes/icons.php';
 require_once '../config/database.php';
 require_once '../includes/topbar_info.php';
 verificarSesion();
 verificarRol(['Administrador', 'Inventario', 'Inventario/Cajero']);
 
-$periodo    = $_GET['periodo'] ?? 'mes';
-$sucursal   = intval($_GET['sucursal'] ?? $_SESSION['sucursal_id']);
-$limite     = intval($_GET['limite'] ?? 20);
+$periodo    = is_scalar($_GET['periodo'] ?? null) ? $_GET['periodo'] : 'mes';
+// [FIX-CONSISTENCIA] Igual que admin/inventario_masVendidos.php (FIX-ALTO-C-02): un usuario
+// Inventario/Inventario-Cajero (limitado a su propia sucursal) podia editar ?sucursal= (o el
+// <select> de abajo, que lista TODAS las sucursales sin filtrar por rol) para ver las ventas
+// e ingresos de OTRA sucursal. Solo Administrador puede elegir sucursal libremente.
+$esAdmin  = ($_SESSION['rol'] ?? '') === 'Administrador';
+$sucursal = $esAdmin ? intval(is_scalar($_GET['sucursal'] ?? null) ? $_GET['sucursal'] : $_SESSION['sucursal_id']) : intval($_SESSION['sucursal_id']);
+$limite     = intval(is_scalar($_GET['limite'] ?? null) ? $_GET['limite'] : 20);
+if (!in_array($limite, [10, 20, 50], true)) $limite = 20;
 
 $fechaDesde = match($periodo) {
     'hoy'    => date('Y-m-d'),
@@ -20,42 +27,79 @@ $fechaDesde = match($periodo) {
     default  => date('Y-m-d', strtotime('-30 days'))
 };
 
+// [FIX-CONSISTENCIA] Igual que admin/inventario_masVendidos.php:
+// 1) incluir 'Modificado'/'Devuelto' (FIX-ALTO-F-01/02/03) — antes solo 'Completada'
+//    subestimaba ventas con devolucion parcial (dinero real que si se cobro).
+// 2) restar del devolucion_id via movimientos_inventario la cantidad realmente devuelta —
+//    venta_productos nunca se toca en una devolucion, asi que sin esto la mercancia
+//    devuelta se seguia contando integra como "vendida".
+$devJoinMV = "
+    LEFT JOIN (
+        SELECT d.venta_id, mi.producto_id, mi.paquete_id, SUM(mi.cantidad) AS cant_devuelta
+        FROM movimientos_inventario mi
+        JOIN devoluciones d ON mi.devolucion_id = d.devolucion_id
+        WHERE mi.tipo = 'Entrada' AND mi.devolucion_id IS NOT NULL
+        GROUP BY d.venta_id, mi.producto_id, mi.paquete_id
+    ) devmv ON devmv.venta_id = vp.venta_id AND devmv.producto_id = vp.producto_id AND devmv.paquete_id <=> vp.paquete_id
+";
+$cantEfectivaMV = "GREATEST(0, vp.cantidad - COALESCE(devmv.cant_devuelta,0))";
+$subEfectivaMV  = "(vp.subtotal * $cantEfectivaMV / NULLIF(vp.cantidad,0))";
+
 $stmt = $pdo->prepare("
     SELECT
         p.producto_id,
         p.codigo,
         p.nombre_producto,
         c.nombre AS categoria,
-        SUM(vp.cantidad) AS total_vendido,
-        SUM(vp.subtotal) AS total_ingresos,
-        COUNT(DISTINCT vp.venta_id) AS num_ventas,
+        SUM($cantEfectivaMV) AS total_vendido,
+        SUM($subEfectivaMV) AS total_ingresos,
+        COUNT(DISTINCT CASE WHEN $cantEfectivaMV > 0 THEN vp.venta_id END) AS num_ventas,
         ss.stock_actual,
         p.precio_venta
     FROM venta_productos vp
     JOIN ventas v ON vp.venta_id = v.venta_id
+    -- [FIX] Filtrar las ventas por la sucursal seleccionada (venta → caja → sucursal);
+    -- antes solo se filtraba el stock mostrado y los totales sumaban TODAS las sucursales
+    JOIN cajas ca ON v.caja_id = ca.caja_id AND ca.sucursal_id = ?
     JOIN productos p ON vp.producto_id = p.producto_id
-    INNER JOIN stock_sucursal ss ON ss.producto_id = p.producto_id AND ss.sucursal_id = ?
+    LEFT JOIN stock_sucursal ss ON ss.producto_id = p.producto_id AND ss.sucursal_id = ?
     LEFT JOIN categorias c ON p.categoria_id = c.categoria_id
-    WHERE v.estado = 'Completada'
+    $devJoinMV
+    WHERE v.estado IN ('Completada','Modificado','Devuelto')
       AND DATE(v.created_at) >= ?
-    GROUP BY p.producto_id, ss.stock_actual
+    GROUP BY p.producto_id, p.codigo, p.nombre_producto, c.nombre, ss.stock_actual, p.precio_venta
+    -- [FIX-MASVENDIDOS-DIVISION-CERO] Un producto vendido y luego devuelto POR COMPLETO en el
+    -- mismo periodo (cantidad efectiva = 0 tras restar la devolución) seguía apareciendo aquí
+    -- con total_vendido=0 -- no es mas vendido, es una venta que termino en $0 neto. Cuando
+    -- ese era el UNICO movimiento del periodo, totalUnidades (abajo) tambien daba 0 y la
+    -- pagina tronaba con Division by zero al calcular el porcentaje de participacion.
+    -- Probado en vivo: vender y devolver el mismo dia un producto sin ninguna otra venta ese
+    -- dia reproducia el error 500 exacto en periodo=hoy.
+    HAVING total_vendido > 0
     ORDER BY total_vendido DESC
     LIMIT $limite
 ");
-$stmt->execute([$sucursal, $fechaDesde]);
+$stmt->execute([$sucursal, $sucursal, $fechaDesde]);
 $masVendidos = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
 // Total del periodo para calcular porcentaje
 $stmtTotal = $pdo->prepare("
-    SELECT COALESCE(SUM(vp.cantidad),0)
+    SELECT COALESCE(SUM($cantEfectivaMV),0)
     FROM venta_productos vp
     JOIN ventas v ON vp.venta_id = v.venta_id
+    -- [FIX] Mismo filtro por sucursal de la venta que en la consulta principal
+    JOIN cajas ca ON v.caja_id = ca.caja_id AND ca.sucursal_id = ?
     JOIN productos p ON vp.producto_id = p.producto_id
-    INNER JOIN stock_sucursal ss ON ss.producto_id = p.producto_id AND ss.sucursal_id = ?
-    WHERE v.estado = 'Completada' AND DATE(v.created_at) >= ?
+    $devJoinMV
+    WHERE v.estado IN ('Completada','Modificado','Devuelto') AND DATE(v.created_at) >= ?
 ");
 $stmtTotal->execute([$sucursal, $fechaDesde]);
-$totalUnidades = $stmtTotal->fetchColumn() ?: 1;
+// [FIX-MASVENDIDOS-DIVISION-CERO] "?: 1" no atrapaba este caso: fetchColumn() devuelve el
+// STRING "0.000" (por el COALESCE+SUM), y en PHP solo el string exacto "0" es falsy — "0.000"
+// se evalúa como verdadero, así que el fallback nunca se activaba y $totalUnidades se quedaba
+// en "0.000", produciendo la misma división entre cero de arriba.
+$totalUnidades = floatval($stmtTotal->fetchColumn());
+if ($totalUnidades <= 0) $totalUnidades = 1;
 
 $sucursales = $pdo->query("SELECT sucursal_id, nombre FROM sucursales WHERE activo = 1")->fetchAll(PDO::FETCH_ASSOC);
 ?>
@@ -80,12 +124,13 @@ $sucursales = $pdo->query("SELECT sucursal_id, nombre FROM sucursales WHERE acti
     .menu-item:hover { background: #eef8ff; color: #14ace7; }
     .menu-item.active { background: #eef8ff; border-left-color: #14ace7; color: #14ace7; font-weight: 600; }
     .divider { height: 1px; background: #f0f0f0; margin: 6px 8px; }
+    .menu-label { padding: 8px 16px 4px; font-size: 10px; font-weight: 700; color: #14ace7; text-transform: uppercase; letter-spacing: 0.5px; }
     .sidebar-footer { padding: 12px 16px; border-top: 1px solid #f0f0f0; font-size: 11px; color: #bbb; white-space: nowrap; }
     .main { flex: 1; display: flex; flex-direction: column; overflow: hidden; background: #f7f7f7; }
     .topbar { background: #14ace7; color: white; padding: 0 20px; height: 52px; display: flex; align-items: center; justify-content: space-between; flex-shrink: 0; }
     .topbar-left { display: flex; align-items: center; gap: 12px; }
     .topbar h2 { font-size: 15px; font-weight: 600; }
-    .toggle-btn { background: none; border: none; color: white; cursor: pointer; font-size: 20px; padding: 4px 8px; border-radius: 4px; }
+    .toggle-btn { background: none; border: none; color: white; cursor: pointer; font-size: 20px; padding: 4px 8px; border-radius: 4px; display: inline-flex; align-items: center; justify-content: center; }
     .toggle-btn:hover { background: rgba(255,255,255,0.2); }
     .topbar-right { display: flex; align-items: center; gap: 14px; font-size: 13px; }
     .logout-btn { background: rgba(255,255,255,0.2); border: 1px solid rgba(255,255,255,0.4); color: white; padding: 5px 14px; border-radius: 5px; cursor: pointer; font-size: 12px; }
@@ -115,36 +160,75 @@ $sucursales = $pdo->query("SELECT sucursal_id, nombre FROM sucursales WHERE acti
     .barra-container { width: 100%; background: #f0f0f0; border-radius: 99px; height: 6px; margin-top: 4px; }
     .barra { background: #14ace7; border-radius: 99px; height: 6px; }
     .sin-resultados { padding: 40px; text-align: center; color: #aaa; font-size: 14px; }
-</style>
+    @media (max-width: 768px) {
+        body { overflow-x: hidden; }
+        .sidebar { position: fixed; top: 0; left: 0; height: 100%; z-index: 300; width: 0; transition: width 0.3s; }
+        .sidebar.collapsed { width: 260px; box-shadow: 4px 0 16px rgba(0,0,0,.15); }
+        .main { width: 100%; }
+        .topbar { padding: 0 12px; height: 48px; }
+        .topbar h2 { font-size: 13px; }
+        .topbar-right { gap: 8px; font-size: 12px; }
+        .topbar-right > span { display: none; }
+        .content { padding: 12px !important; display: block !important; }
+        .content > div + div { margin-top: 12px; }
+        .card { overflow-x: auto; }
+        th, td { padding: 8px 10px; font-size: 12px; }
+        .form-group input, .form-group select, .form-group textarea { font-size: 16px; }
+        .logout-btn { padding: 5px 10px; font-size: 11px; }
+    }
+    </style>
 
 <div class="sidebar" id="sidebar">
     <div class="sidebar-header">
         <h3>Ferretería Aldrete</h3>
-        <p><?= $_SESSION['rol'] ?></p>
+        <p>Inventario</p>
     </div>
     <div class="sidebar-menu">
         <a class="menu-item" href="inicioInventario.php">Inicio</a>
+        <div class="divider"></div>
+
+        <div class="menu-label">Inventario</div>
         <a class="menu-item" href="productos.php">Productos</a>
         <a class="menu-item" href="categorias.php">Categorías</a>
-        <div class="divider"></div>
-        <a class="menu-item" href="entradas.php">Entradas de productos</a>
+        <a class="menu-item" href="unidades.php">Unidades de medida</a>
+        <a class="menu-item" href="entradas.php">Entradas</a>
         <a class="menu-item" href="salidas.php">Salidas y mermas</a>
-        <a class="menu-item" href="historial.php">Historial de movimientos</a>
+        <a class="menu-item" href="historial.php">Movimientos</a>
         <div class="divider"></div>
+
+        <div class="menu-label">Proveedores</div>
         <a class="menu-item" href="proveedores.php">Proveedores</a>
-        <a class="menu-item" href="compras.php">Compras a proveedor</a>
+        <a class="menu-item" href="compras.php">Compras</a>
         <div class="divider"></div>
+
+        <div class="menu-label">Más</div>
         <a class="menu-item" href="paquetes.php">Paquetes</a>
         <a class="menu-item" href="transferencias.php">Transferencias</a>
+        <a class="menu-item" href="promociones.php">Promociones</a>
         <a class="menu-item active" href="masVendidos.php">Más vendidos</a>
     </div>
     <div class="sidebar-footer">v1.0.0</div>
 </div>
+<script>
+// Restaurar el scroll del sidebar ANTES de que se pinte el resto de la pagina — si se
+// hace hasta el <script> del final, primero se ve el sidebar en 0 y luego "salta" a la
+// posicion guardada, dando sensacion de lag. Aqui corre justo despues del sidebar, antes
+// de que el navegador tenga que parsear el resto del contenido de la pagina.
+(function() {
+    var menu = document.querySelector('.sidebar-menu');
+    if (!menu) return;
+    var saved = sessionStorage.getItem('cajeroInvSidebarScroll');
+    if (saved !== null) menu.scrollTop = parseInt(saved, 10) || 0;
+    menu.addEventListener('scroll', function() {
+        sessionStorage.setItem('cajeroInvSidebarScroll', menu.scrollTop);
+    });
+})();
+</script>
 
 <div class="main">
     <div class="topbar">
         <div class="topbar-left">
-            <button class="toggle-btn" onclick="toggleSidebar()">&#9776;</button>
+            <button class="toggle-btn" onclick="toggleSidebar()"><?= icono('menu') ?></button>
             <h2>Productos más vendidos</h2>
         </div>
         <div class="topbar-right">
@@ -165,6 +249,7 @@ $sucursales = $pdo->query("SELECT sucursal_id, nombre FROM sucursales WHERE acti
                         <option value="año" <?= $periodo==='año'?'selected':'' ?>>Último año</option>
                     </select>
                 </div>
+                <?php if ($esAdmin): ?>
                 <div class="filtro-group">
                     <label>Sucursal</label>
                     <select name="sucursal">
@@ -173,6 +258,7 @@ $sucursales = $pdo->query("SELECT sucursal_id, nombre FROM sucursales WHERE acti
                         <?php endforeach; ?>
                     </select>
                 </div>
+                <?php endif; ?>
                 <div class="filtro-group">
                     <label>Mostrar top</label>
                     <select name="limite">
@@ -246,4 +332,3 @@ function toggleSidebar() { document.getElementById('sidebar').classList.toggle('
 <script src="../includes/auto_filter.js"></script>
 </body>
 </html>
-

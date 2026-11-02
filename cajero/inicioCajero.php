@@ -5,42 +5,44 @@ session_start();
 require_once '../includes/auth.php';
 require_once '../config/database.php';
 require_once '../includes/topbar_info.php';
+require_once '../includes/icons.php';
 verificarSesion();
 verificarRol(['Administrador', 'Cajero', 'Inventario/Cajero']);
 
-// Estado de caja actual
-$stmt = $pdo->prepare("SELECT * FROM cajas WHERE usuario_id = ? AND estado = 'Abierta' LIMIT 1");
+// Estado de caja
+$stmt = $pdo->prepare("SELECT * FROM cajas WHERE usuario_id = ? AND estado = 'Abierta' ORDER BY abierta_en DESC LIMIT 1");
 $stmt->execute([$_SESSION['usuario_id']]);
 $cajaActual = $stmt->fetch(PDO::FETCH_ASSOC);
 
-// Estadísticas del turno actual
-$ventasHoy = 0;
-$totalHoy  = 0;
-$pendientes = 0;
-$creditosActivos = 0;
+// Estadísticas del turno
+$ventasTurno = 0;
+$totalTurno  = 0;
+$pendientes  = 0;
 
 if ($cajaActual) {
-    $stmtV = $pdo->prepare("SELECT COUNT(*), COALESCE(SUM(total),0) FROM ventas WHERE caja_id = ? AND estado = 'Completada'");
+    // [FIX] Mismos estados que corteCaja.php: una venta con devolución parcial pasa a
+    // 'Modificado' y debe seguir contando en el total del turno (con su total ya reducido)
+    $stmtV = $pdo->prepare("SELECT COUNT(*), COALESCE(SUM(total),0) FROM ventas WHERE caja_id = ? AND estado IN ('Completada','Modificado','Devuelto')");
     $stmtV->execute([$cajaActual['caja_id']]);
-    [$ventasHoy, $totalHoy] = $stmtV->fetch(PDO::FETCH_NUM);
+    [$ventasTurno, $totalTurno] = $stmtV->fetch(PDO::FETCH_NUM);
 
     $stmtP = $pdo->prepare("SELECT COUNT(*) FROM ventas WHERE caja_id = ? AND estado = 'Pendiente'");
     $stmtP->execute([$cajaActual['caja_id']]);
     $pendientes = $stmtP->fetchColumn();
 }
 
-$stmtC = $pdo->prepare("
-    SELECT COUNT(*) 
-    FROM creditos c
-    JOIN ventas v ON c.venta_id = v.venta_id
-    JOIN cajas ca ON v.caja_id = ca.caja_id
-    WHERE ca.sucursal_id = ?
-    AND c.estado = 'Activo'
+// Clientes con deuda (igual que creditos.php)
+// Decision de negocio (2026-07-31): los creditos son GLOBALES — el cliente puede pagar
+// su deuda en cualquier sucursal porque es la misma empresa. Este contador debe coincidir
+// con lo que muestra creditos.php (que tambien es global).
+$stmtCred = $pdo->query("
+    SELECT COUNT(DISTINCT cr.cliente_id)
+    FROM creditos cr
+    WHERE cr.estado IN ('Activo', 'Vencido')
 ");
-$stmtC->execute([$_SESSION['sucursal_id']]);
-$creditosActivos = $stmtC->fetchColumn();
+$creditosActivos = $stmtCred->fetchColumn();
 
-// Últimas ventas
+// Últimas ventas del turno
 $ultimasVentas = [];
 if ($cajaActual) {
     $stmtUV = $pdo->prepare("
@@ -59,7 +61,7 @@ if ($cajaActual) {
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Cajero — Ferretería Aldrete</title>
+    <title>Inicio — Ferretería Aldrete</title>
 </head>
 <body>
 <style>
@@ -74,36 +76,49 @@ if ($cajaActual) {
     .menu-item { display: block; padding: 10px 16px; font-size: 13px; color: #555; cursor: pointer; border-left: 3px solid transparent; text-decoration: none; transition: all 0.15s; white-space: nowrap; }
     .menu-item:hover { background: #eef8ff; color: #14ace7; }
     .menu-item.active { background: #eef8ff; border-left-color: #14ace7; color: #14ace7; font-weight: 600; }
+    .menu-label { padding: 8px 16px 4px; font-size: 10px; color: #14ace7; font-weight: 700; text-transform: uppercase; letter-spacing: 0.8px; }
     .divider { height: 1px; background: #f0f0f0; margin: 6px 8px; }
     .sidebar-footer { padding: 12px 16px; border-top: 1px solid #f0f0f0; font-size: 11px; color: #bbb; white-space: nowrap; }
     .main { flex: 1; display: flex; flex-direction: column; overflow: hidden; background: #f7f7f7; }
     .topbar { background: #14ace7; color: white; padding: 0 20px; height: 52px; display: flex; align-items: center; justify-content: space-between; flex-shrink: 0; }
     .topbar-left { display: flex; align-items: center; gap: 12px; }
     .topbar h2 { font-size: 15px; font-weight: 600; }
-    .toggle-btn { background: none; border: none; color: white; cursor: pointer; font-size: 20px; padding: 4px 8px; border-radius: 4px; }
+    .toggle-btn { background: none; border: none; color: white; cursor: pointer; font-size: 20px; padding: 4px 8px; border-radius: 4px; display: inline-flex; align-items: center; justify-content: center; }
     .toggle-btn:hover { background: rgba(255,255,255,0.2); }
     .topbar-right { display: flex; align-items: center; gap: 14px; font-size: 13px; }
     .logout-btn { background: rgba(255,255,255,0.2); border: 1px solid rgba(255,255,255,0.4); color: white; padding: 5px 14px; border-radius: 5px; cursor: pointer; font-size: 12px; }
     .logout-btn:hover { background: rgba(255,255,255,0.3); }
-    .content { flex: 1; padding: 28px; overflow-y: auto; }
-    .content h1 { font-size: 20px; color: #222; margin: 0 0 20px; font-weight: 600; }
-    .caja-status { border-radius: 8px; padding: 18px 20px; margin-bottom: 20px; display: flex; justify-content: space-between; align-items: center; }
+    .content { flex: 1; padding: 24px; overflow-y: auto; }
+    .caja-status { border-radius: 8px; padding: 16px 20px; margin-bottom: 20px; display: flex; justify-content: space-between; align-items: center; }
     .caja-abierta { background: #e8f5e9; border: 1px solid #c8e6c9; }
     .caja-cerrada { background: #fdecea; border: 1px solid #ffcdd2; }
-    .caja-info h3 { font-size: 16px; font-weight: 700; margin: 0 0 4px; }
+    .caja-info h3 { font-size: 15px; font-weight: 700; margin: 0 0 4px; }
     .caja-abierta .caja-info h3 { color: #2e7d32; }
     .caja-cerrada .caja-info h3 { color: #c0392b; }
     .caja-info p { font-size: 12px; color: #888; margin: 0; }
-    .btn-caja { padding: 10px 20px; border-radius: 6px; border: none; cursor: pointer; font-size: 13px; font-weight: 600; text-decoration: none; display: inline-block; }
-    .btn-abrir-caja { background: #14ace7; color: white; }
-    .btn-abrir-caja:hover { background: #1196cb; }
-    .btn-cerrar-caja { background: #c0392b; color: white; }
-    .btn-cerrar-caja:hover { background: #a93226; }
-    .stats { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 14px; margin-bottom: 20px; }
-    .stat { background: white; border-radius: 8px; padding: 18px; border: 0.5px solid #e8e8e8; border-top: 3px solid #14ace7; }
+    .btn-caja { padding: 9px 18px; border-radius: 6px; border: none; cursor: pointer; font-size: 13px; font-weight: 600; text-decoration: none; display: inline-block; }
+    .btn-abrir { background: #14ace7; color: white; }
+    .btn-abrir:hover { background: #1196cb; }
+    .btn-cerrar { background: #c0392b; color: white; }
+    .btn-cerrar:hover { background: #a93226; }
+    .stats { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px,1fr)); gap: 14px; margin-bottom: 20px; }
+    .stat { background: white; border-radius: 8px; padding: 16px; border: 0.5px solid #e8e8e8; border-top: 3px solid #14ace7; }
     .stat p { font-size: 11px; color: #999; margin: 0 0 6px; text-transform: uppercase; letter-spacing: 0.5px; }
     .stat h3 { font-size: 24px; font-weight: 700; color: #222; margin: 0; }
     .stat small { font-size: 11px; color: #14ace7; }
+    .accesos { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 20px; }
+    .acceso-card { background: white; border-radius: 8px; border: 0.5px solid #e8e8e8; padding: 16px; text-decoration: none; display: flex; align-items: center; gap: 12px; transition: border-color 0.15s; }
+    .acceso-card:hover { border-color: #14ace7; }
+    .acceso-icon { width: 38px; height: 38px; border-radius: 8px; display: flex; align-items: center; justify-content: center; font-size: 18px; flex-shrink: 0; }
+    .icon-venta { background: #e3f2fd; color: #1565c0; }
+    .icon-inv { background: #e8f5e9; color: #2e7d32; }
+    .icon-clientes { background: #e3f2fd; color: #1565c0; }
+    .icon-creditos { background: #f3e5f5; color: #7b1fa2; }
+    .icon-productos { background: #e8f5e9; color: #2e7d32; }
+    .icon-entradas { background: #e3f2fd; color: #1565c0; }
+    .icon-svg { vertical-align: -3px; flex-shrink: 0; }
+    .acceso-info h4 { font-size: 13px; font-weight: 600; color: #333; margin: 0 0 2px; }
+    .acceso-info p { font-size: 11px; color: #aaa; margin: 0; }
     .tabla { background: white; border-radius: 8px; border: 0.5px solid #e8e8e8; overflow: hidden; }
     .tabla-header { padding: 14px 18px; border-bottom: 0.5px solid #eee; font-size: 14px; font-weight: 600; color: #333; display: flex; justify-content: space-between; align-items: center; }
     .tabla-header a { font-size: 12px; color: #14ace7; text-decoration: none; font-weight: 400; }
@@ -114,9 +129,23 @@ if ($cajaActual) {
     .badge-terminal { background: #e3f2fd; color: #1565c0; }
     .badge-mixto { background: #f3e5f5; color: #6a1b9a; }
     .badge-credito { background: #e3f2fd; color: #1565c0; }
-    .msg { padding: 12px 16px; border-radius: 6px; font-size: 13px; margin-bottom: 16px; }
-    .msg-exito { background: #e8f5e9; color: #2e7d32; border-left: 3px solid #2e7d32; }
-</style>
+    @media (max-width: 768px) {
+        body { overflow-x: hidden; }
+        .sidebar { position: fixed; top: 0; left: 0; height: 100%; z-index: 300; width: 0; transition: width 0.3s; }
+        .sidebar.collapsed { width: 260px; box-shadow: 4px 0 16px rgba(0,0,0,.15); }
+        .main { width: 100%; }
+        .topbar { padding: 0 12px; height: 48px; }
+        .topbar h2 { font-size: 13px; }
+        .topbar-right { gap: 8px; font-size: 12px; }
+        .topbar-right > span { display: none; }
+        .content { padding: 12px !important; display: block !important; }
+        .content > div + div { margin-top: 12px; }
+        .card { overflow-x: auto; }
+        th, td { padding: 8px 10px; font-size: 12px; }
+        .form-group input, .form-group select, .form-group textarea { font-size: 16px; }
+        .logout-btn { padding: 5px 10px; font-size: 11px; }
+    }
+    </style>
 
 <div class="sidebar" id="sidebar">
     <div class="sidebar-header">
@@ -125,36 +154,61 @@ if ($cajaActual) {
     </div>
     <div class="sidebar-menu">
         <a class="menu-item active" href="inicioCajero.php">Inicio</a>
+        <div class="divider"></div>
+
+        <div class="menu-label">Ventas</div>
         <a class="menu-item" href="nuevaVenta.php">Nueva venta</a>
         <a class="menu-item" href="historialVentas.php">Historial de ventas</a>
+        <a class="menu-item" href="ventasPendientes.php">Ventas a Domicilio</a>
+        <a class="menu-item" href="devoluciones.php">Devoluciones</a>
         <div class="divider"></div>
+
+        <div class="menu-label">Caja</div>
         <a class="menu-item" href="abrirCaja.php">Abrir caja</a>
         <a class="menu-item" href="corteCaja.php">Corte de caja</a>
         <a class="menu-item" href="historialCortes.php">Historial de cortes</a>
         <div class="divider"></div>
+
+        <div class="menu-label">Clientes</div>
         <a class="menu-item" href="clientes.php">Clientes</a>
         <a class="menu-item" href="creditos.php">Créditos</a>
-        <a class="menu-item" href="abonos.php">Abonos</a>
         <div class="divider"></div>
-        <a class="menu-item" href="ventasPendientes.php">Ventas pendientes</a>
-        <a class="menu-item" href="devoluciones.php">Devoluciones</a>
+
+        <div class="menu-label">Consultar</div>
+        <a class="menu-item" href="promociones.php">Promociones</a>
+        <a class="menu-item" href="paquetes.php">Paquetes</a>
+        <a class="menu-item" href="masVendidos.php">Más vendidos</a>
+        <a class="menu-item" href="historial.php">Movimientos</a>
     </div>
     <div class="sidebar-footer">v1.0.0</div>
 </div>
+<script>
+// Restaurar el scroll del sidebar ANTES de que se pinte el resto de la pagina — si se
+// hace hasta el <script> del final, primero se ve el sidebar en 0 y luego "salta" a la
+// posicion guardada, dando sensacion de lag. Aqui corre justo despues del sidebar, antes
+// de que el navegador tenga que parsear el resto del contenido de la pagina.
+(function() {
+    var menu = document.querySelector('.sidebar-menu');
+    if (!menu) return;
+    var saved = sessionStorage.getItem('cajeroInvSidebarScroll');
+    if (saved !== null) menu.scrollTop = parseInt(saved, 10) || 0;
+    menu.addEventListener('scroll', function() {
+        sessionStorage.setItem('cajeroInvSidebarScroll', menu.scrollTop);
+    });
+})();
+</script>
 
 <div class="main">
     <div class="topbar">
         <div class="topbar-left">
-            <button class="toggle-btn" onclick="toggleSidebar()">&#9776;</button>
-            <h2>Panel de Cajero</h2>
+            <button class="toggle-btn" onclick="toggleSidebar()"><?= icono('menu') ?></button>
+            <h2>Panel Cajero</h2>
         </div>
         <div class="topbar-right">
-<span>
-   Bienvenido, <?= htmlspecialchars($_SESSION['nombre_completo']) ?>
-    <span style="opacity:0.75;font-size:12px;margin-left:6px;"> <?= htmlspecialchars($nombreSucursal) ?></span>
-</span>
-
-
+            <span>
+                <?= htmlspecialchars($_SESSION['nombre_completo']) ?>
+                <span style="opacity:.75;font-size:12px;">— <?= htmlspecialchars($nombreSucursal) ?></span>
+            </span>
             <form method="POST" action="/logout.php">
                 <button class="logout-btn" type="submit">Cerrar sesión</button>
             </form>
@@ -162,24 +216,27 @@ if ($cajaActual) {
     </div>
 
     <div class="content">
+        <?php // [FIX-CONSISTENCIA] (portado de admin/cajero_inicio.php): mostrar los mensajes
+              // de cajaAbierta/cajaCerrada/error_ya_cerrada que corteCaja.php y abrirCaja.php ya
+              // enviaban por redirect — esta pagina no mostraba ninguno, dejando cierres
+              // duplicados (segunda peticion, 0 filas afectadas) sin ninguna explicacion visible. ?>
         <?php if (isset($_GET['msg'])): ?>
             <?php if ($_GET['msg'] === 'cajaAbierta'): ?>
-                <div class="msg msg-exito">Caja abierta correctamente. ¡Buen turno!</div>
+                <div class="msg" style="background:#e8f5e9;color:#2e7d32;border-left:3px solid #2e7d32;padding:12px 16px;border-radius:6px;font-size:13px;margin-bottom:16px;">Caja abierta correctamente. ¡Buen turno!</div>
             <?php elseif ($_GET['msg'] === 'cajaCerrada'): ?>
-                <div class="msg msg-exito">Caja cerrada correctamente.</div>
+                <div class="msg" style="background:#e8f5e9;color:#2e7d32;border-left:3px solid #2e7d32;padding:12px 16px;border-radius:6px;font-size:13px;margin-bottom:16px;">Caja cerrada correctamente.</div>
+            <?php elseif ($_GET['msg'] === 'error_ya_cerrada'): ?>
+                <div class="msg" style="background:#fdecea;color:#c0392b;border-left:3px solid #c0392b;padding:12px 16px;border-radius:6px;font-size:13px;margin-bottom:16px;">Esta caja ya había sido cerrada (probablemente desde otra pestaña o dispositivo). El corte ya está registrado.</div>
             <?php endif; ?>
         <?php endif; ?>
-
-        <h1>Resumen del turno</h1>
-
         <!-- Estado de caja -->
         <?php if ($cajaActual): ?>
             <div class="caja-status caja-abierta">
                 <div class="caja-info">
                     <h3>Turno #<?= $cajaActual['numero_turno'] ?> — Abierta</h3>
-                    <p>Desde <?= date('d/m/Y H:i', strtotime($cajaActual['abierta_en'])) ?> · Monto inicial: $<?= number_format($cajaActual['monto_apertura'], 2) ?></p>
+                    <p>Desde <?= date('d/m/Y H:i', strtotime($cajaActual['abierta_en'])) ?> · Apertura: $<?= number_format($cajaActual['monto_apertura'],2) ?></p>
                 </div>
-                <a class="btn-caja btn-cerrar-caja" href="corteCaja.php">Cerrar caja</a>
+                <a class="btn-caja btn-cerrar" href="corteCaja.php">Cerrar caja</a>
             </div>
         <?php else: ?>
             <div class="caja-status caja-cerrada">
@@ -187,20 +244,20 @@ if ($cajaActual) {
                     <h3>Sin caja abierta</h3>
                     <p>Abre tu caja para comenzar a registrar ventas.</p>
                 </div>
-                <a class="btn-caja btn-abrir-caja" href="abrirCaja.php">Abrir caja</a>
+                <a class="btn-caja btn-abrir" href="abrirCaja.php">Abrir caja</a>
             </div>
         <?php endif; ?>
 
-        <!-- Estadísticas -->
+        <!-- Stats -->
         <div class="stats">
             <div class="stat">
                 <p>Ventas del turno</p>
-                <h3><?= $ventasHoy ?></h3>
+                <h3><?= $ventasTurno ?></h3>
                 <small>Completadas</small>
             </div>
             <div class="stat">
                 <p>Total cobrado</p>
-                <h3>$<?= number_format($totalHoy, 2) ?></h3>
+                <h3>$<?= number_format($totalTurno,2) ?></h3>
                 <small>En este turno</small>
             </div>
             <div class="stat">
@@ -209,10 +266,38 @@ if ($cajaActual) {
                 <small>Por entregar</small>
             </div>
             <div class="stat">
-                <p>Créditos activos</p>
+                <p>Clientes con deuda</p>
                 <h3><?= $creditosActivos ?></h3>
-                <small>Por pagar</small>
+                <small>Con crédito pendiente</small>
             </div>
+        </div>
+
+        <!-- Accesos rápidos -->
+        <div class="accesos">
+            <a class="acceso-card" href="nuevaVenta.php">
+                <div class="acceso-icon icon-venta"><?= icono('shopping-cart', '', 20) ?></div>
+                <div class="acceso-info"><h4>Nueva venta</h4><p>Registrar cobro</p></div>
+            </a>
+            <a class="acceso-card" href="ventasPendientes.php">
+                <div class="acceso-icon icon-inv"><?= icono('truck', '', 20) ?></div>
+                <div class="acceso-info"><h4>Ventas a Domicilio</h4><p><?= $pendientes > 0 ? $pendientes . ' por entregar' : 'Pedidos por entregar' ?></p></div>
+            </a>
+            <a class="acceso-card" href="historialVentas.php">
+                <div class="acceso-icon icon-entradas"><?= icono('clipboard-list', '', 20) ?></div>
+                <div class="acceso-info"><h4>Historial de ventas</h4><p>Consultar y reimprimir</p></div>
+            </a>
+            <a class="acceso-card" href="clientes.php">
+                <div class="acceso-icon icon-clientes"><?= icono('user', '', 20) ?></div>
+                <div class="acceso-info"><h4>Clientes</h4><p>Buscar o registrar</p></div>
+            </a>
+            <a class="acceso-card" href="creditos.php">
+                <div class="acceso-icon icon-creditos"><?= icono('credit-card', '', 20) ?></div>
+                <div class="acceso-info"><h4>Créditos</h4><p>Ver saldos pendientes</p></div>
+            </a>
+            <a class="acceso-card" href="corteCaja.php">
+                <div class="acceso-icon icon-productos"><?= icono('banknote', '', 20) ?></div>
+                <div class="acceso-info"><h4>Corte de caja</h4><p>Cerrar el turno</p></div>
+            </a>
         </div>
 
         <!-- Últimas ventas -->
@@ -227,22 +312,19 @@ if ($cajaActual) {
                     <span style="color:#aaa;font-size:12px;">#<?= $v['venta_id'] ?></span>
                     <span><?= htmlspecialchars($v['cliente'] ?? 'Público general') ?></span>
                     <span class="badge badge-<?= strtolower($v['metodo_pago']) ?>"><?= $v['metodo_pago'] ?></span>
-                    <span style="font-weight:600;">$<?= number_format($v['total'], 2) ?></span>
+                    <span style="font-weight:600;">$<?= number_format($v['total'],2) ?></span>
                     <span style="color:#aaa;font-size:12px;"><?= date('H:i', strtotime($v['created_at'])) ?></span>
                 </div>
                 <?php endforeach; ?>
             <?php else: ?>
-                <div class="tabla-row"><span style="color:#aaa;">No hay ventas en este turno aún.</span></div>
+                <div class="tabla-row"><span style="color:#aaa;">No hay ventas en este turno.</span></div>
             <?php endif; ?>
         </div>
     </div>
 </div>
 
 <script>
-function toggleSidebar() {
-    document.getElementById('sidebar').classList.toggle('collapsed');
-}
+function toggleSidebar() { document.getElementById('sidebar').classList.toggle('collapsed'); }
 </script>
 </body>
 </html>
-

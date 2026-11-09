@@ -127,7 +127,7 @@ if (isset($_GET['get_abonos_cliente'])) {
     $cliente_id = intval($_GET['get_abonos_cliente']);
     if ($cliente_id <= 0) { echo json_encode([]); exit(); }
     $stmt = $pdo->prepare("
-        SELECT a.abono_id, a.folio AS folio_pago, a.monto, a.comision_terminal, a.metodo_pago, a.notas, a.created_at,
+        SELECT a.abono_id, a.folio AS folio_pago, DATE_FORMAT(a.created_at, '%Y%m') AS periodo_pago, a.monto, a.comision_terminal, a.metodo_pago, a.notas, a.created_at,
                u.nombre_completo AS cajero,
                COALESCE(v.folio, CONCAT('Crédito #', cr.credito_id)) AS folio
         FROM abonos a
@@ -150,6 +150,13 @@ if (isset($_GET['ticket_abono'])) {
     try {
         $folioPago = trim(is_scalar($_GET['ticket_abono'] ?? null) ? (string)$_GET['ticket_abono'] : '');
         if ($folioPago === '') { echo json_encode(null); exit(); }
+        // [FIX-TICKET-ABONO-PERIODO] El folio de un pago se reinicia cada mes (0001, 0002...), asi que el MISMO folio
+        // existe en varios meses (ej. el 0018 de octubre y el 0018 de noviembre). Antes se buscaba solo por folio:
+        // el comprobante mezclaba pagos de clientes y meses distintos (cliente, fecha y cajero del pago MAS VIEJO y
+        // el total de ambos). Ahora la clave es folio + periodo (AAAAMM). Sin periodo valido se usa el mes actual,
+        // que es el del comprobante que se imprime justo despues de registrar un pago.
+        $periodoPago = is_scalar($_GET['periodo'] ?? null) ? trim((string)$_GET['periodo']) : '';
+        if (!preg_match('/^\d{6}$/', $periodoPago)) $periodoPago = date('Ym');
         // Filtro de sucursal via caja: un admin viendo la sucursal X no puede pedir el
         // comprobante de un pago registrado en otra sucursal.
         $stmtTA = $pdo->prepare("
@@ -165,10 +172,10 @@ if (isset($_GET['ticket_abono'])) {
             JOIN usuarios u  ON a.usuario_id = u.usuario_id
             LEFT JOIN ventas v ON cr.venta_id = v.venta_id
             JOIN cajas ca ON a.caja_id = ca.caja_id AND ca.sucursal_id = ?
-            WHERE a.folio = ?
+            WHERE a.folio = ? AND DATE_FORMAT(a.created_at, '%Y%m') = ?
             ORDER BY a.abono_id ASC
         ");
-        $stmtTA->execute([$sucursalVista, $folioPago]);
+        $stmtTA->execute([$sucursalVista, $folioPago, $periodoPago]);
         $filasTA = $stmtTA->fetchAll(PDO::FETCH_ASSOC);
         if (!$filasTA) { echo json_encode(null); exit(); }
 
@@ -418,7 +425,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'regis
 
         $pdo->commit();
         if ($lockAbAdquirido) $pdo->query("SELECT RELEASE_LOCK(" . $pdo->quote($folioLockAb) . ")");
-        echo json_encode(['ok' => true, 'folio' => $folioAbono]);
+        echo json_encode(['ok' => true, 'folio' => $folioAbono, 'periodo' => $anioFolioAb . $mesFolioAb]);
     } catch (\PDOException $e) {
         // [AUTOFIX] BUG-08: Errores PDO (técnicos) no se exponen al cliente
         if ($pdo->inTransaction()) $pdo->rollBack();
@@ -1453,7 +1460,7 @@ function cargarHistorialPagos(clienteId) {
                     // [FEATURE-TICKET-ABONO] a.folio_pago solo existe en pagos registrados con el
                     // comprobante activo -- los abonos viejos no tienen ticket.
                     const btnTicket = a.folio_pago
-                        ? `<button type="button" class="btn-print-ticket" onclick="imprimirTicketAbono('${esc(a.folio_pago)}')">Ticket</button>`
+                        ? `<button type="button" class="btn-print-ticket" onclick="imprimirTicketAbono('${esc(a.folio_pago)}', '${esc(a.periodo_pago)}')">Ticket</button>`
                         : '';
                     return `<tr>
                         <td><span style="font-weight:700;color:#2e7d32;">$${parseFloat(a.monto).toFixed(2)}</span>${com>0?'<br><span style="font-size:11px;color:#1565c0;">+$'+com.toFixed(2)+' com.</span>':''}</td>
@@ -1469,9 +1476,9 @@ function cargarHistorialPagos(clienteId) {
 }
 
 // [FEATURE-TICKET-ABONO] (espejo de cajeroInventario/creditos.php)
-function imprimirTicketAbono(folio) {
+function imprimirTicketAbono(folio, periodo) {
     if (!folio) return;
-    fetch(`abonos.php?ticket_abono=${encodeURIComponent(folio)}`)
+    fetch(`abonos.php?ticket_abono=${encodeURIComponent(folio)}&periodo=${encodeURIComponent(periodo || '')}`)
         .then(r => r.json())
         .then(pago => {
             if (!pago || pago.error) { alert('No se pudo cargar el comprobante.'); return; }
@@ -1839,7 +1846,7 @@ function submitAbono(e) {
                 document.getElementById('abMsgOk').style.display = 'block';
                 // [FEATURE-TICKET-ABONO] Imprimir automaticamente el comprobante; el reload se
                 // retrasa para dar tiempo a que abra el dialogo de impresion.
-                if (res.folio) imprimirTicketAbono(res.folio);
+                if (res.folio) imprimirTicketAbono(res.folio, res.periodo);
                 setTimeout(() => location.reload(), 2200);
             } else {
                 btn.disabled = false;

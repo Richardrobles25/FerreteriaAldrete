@@ -15,11 +15,23 @@
                 btn.style.display = 'none';
             });
 
-            // Envío inmediato al cambiar selects, fechas, checkboxes y radios
-            filtros.querySelectorAll('select, input[type="date"], input[type="checkbox"], input[type="radio"]')
+            // Envío inmediato al cambiar selects, checkboxes y radios
+            filtros.querySelectorAll('select, input[type="checkbox"], input[type="radio"]')
                 .forEach(function (el) {
                     el.addEventListener('change', function () { form.submit(); });
                 });
+
+            // [FIX-FILTROS-FECHA] Fechas: al teclear el año el navegador avisa un cambio por cada dígito (año 0002, 0020,
+            // 0202...) y cada uno recargaba la página con ese filtro a medio escribir. Ahora solo se envía una fecha
+            // completa (año 1900-2099) o un campo vaciado, y se espera un momento por si se sigue escribiendo.
+            var timerFecha;
+            filtros.querySelectorAll('input[type="date"]').forEach(function (el) {
+                el.addEventListener('change', function () {
+                    clearTimeout(timerFecha);
+                    if (el.value !== '' && !/^(19|20)\d{2}-\d{2}-\d{2}$/.test(el.value)) return;
+                    timerFecha = setTimeout(function () { form.submit(); }, 700);
+                });
+            });
 
             // Envío con debounce para inputs de texto (omite los que tengan data-no-auto)
             var timer;

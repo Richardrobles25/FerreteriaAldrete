@@ -12,12 +12,29 @@ $fecha    = is_scalar($_GET['fecha'] ?? null) ? $_GET['fecha'] : date('Y-m-d');
 $tipo     = is_scalar($_GET['tipo'] ?? null) ? $_GET['tipo'] : '';
 $busqueda = trim(is_scalar($_GET['buscar'] ?? null) ? (string)$_GET['buscar'] : '');
 
+// [FIX-FILTROS-HISTORIAL] Solo fechas reales AAAA-MM-DD entre 2000 y 2100. Al teclear el año en el calendario el navegador
+// pasa por 0002, 0020, 0202... y cada uno se mandaba como filtro (resultados "muy diferentes"); una fecha invalida o
+// incompleta ahora se ignora. Tipo solo de la lista conocida.
+$fechaValidaHist = function ($f) {
+    if (!is_string($f) || !preg_match('/^(\d{4})-(\d{2})-(\d{2})$/', $f, $mF)) return '';
+    return (checkdate((int)$mF[2], (int)$mF[3], (int)$mF[1]) && (int)$mF[1] >= 2000 && (int)$mF[1] <= 2100) ? $f : '';
+};
+if (!in_array($tipo, ['Entrada', 'Salida', 'Ajuste', 'Transferencia'], true)) $tipo = '';
+$fecha = $fechaValidaHist($fecha);
+
 $where  = "WHERE m.sucursal_id = ?";
 $params = [$_SESSION['sucursal_id']];
 
 if ($fecha) { $where .= " AND DATE(m.created_at) = ?"; $params[] = $fecha; }
 if ($tipo)  { $where .= " AND m.tipo = ?"; $params[] = $tipo; }
-if ($busqueda) { $where .= " AND p.nombre_producto LIKE ?"; $params[] = '%'.$busqueda.'%'; }
+// [FIX-BUSQUEDA-HISTORIAL] Busca por nombre O codigo (el buscador viejo filtraba en pantalla cualquier texto de la fila,
+// incluido el codigo). addcslashes: un "%" o "_" escrito por el usuario se busca tal cual, no como comodin.
+// Varias palabras: cada una debe aparecer (en cualquier orden) en el nombre o en el codigo, p. ej. "blanco cemento".
+foreach (array_slice(preg_split('/\s+/u', $busqueda, -1, PREG_SPLIT_NO_EMPTY) ?: [], 0, 8) as $termBus) {
+    $likeBus = '%' . addcslashes($termBus, '%_\\') . '%';
+    $where  .= " AND (p.nombre_producto LIKE ? OR p.codigo LIKE ?)";
+    $params[] = $likeBus; $params[] = $likeBus;
+}
 
 require_once '../includes/topbar_info.php';
 
@@ -227,7 +244,7 @@ $resumen = $stmtRes->fetch(PDO::FETCH_ASSOC);
             <div class="filtros">
                 <div class="filtro-group">
                     <label>Buscar producto</label>
-                    <input type="text" name="buscar" placeholder="Nombre..." value="<?= htmlspecialchars($busqueda) ?>" oninput="filtrarTabla(this.value)" onkeydown="if(event.key==='Enter'){event.preventDefault();}" style="width:160px;" data-no-auto>
+                    <input type="text" name="buscar" placeholder="Nombre..." value="<?= htmlspecialchars($busqueda) ?>" style="width:160px;" title="Busca por nombre o código en todo el historial" data-busqueda-servidor data-no-auto>
                 </div>
                 <div class="filtro-group">
                     <label>Fecha</label>
@@ -250,6 +267,8 @@ $resumen = $stmtRes->fetch(PDO::FETCH_ASSOC);
             </div>
         </form>
 
+        <!-- [FIX-BUSQUEDA-HISTORIAL] zona que se vuelve a pedir al servidor al escribir en "Buscar producto" -->
+        <div id="resultadosHistorial">
         <div class="stats">
             <div class="stat"><p>Entradas</p><h3><?= number_format(floatval($resumen['total_entradas']),2) ?></h3></div>
             <div class="stat"><p>Salidas</p><h3><?= number_format(floatval($resumen['total_salidas']),2) ?></h3></div>
@@ -302,9 +321,10 @@ $resumen = $stmtRes->fetch(PDO::FETCH_ASSOC);
                 </tbody>
             </table>
             <?php else: ?>
-                <div class="sin-resultados">No hay movimientos registrados.</div>
+                <div class="sin-resultados">No hay movimientos con estos filtros.</div>
             <?php endif; ?>
         </div>
+        </div><!-- /resultadosHistorial -->
     </div>
 </div>
 
@@ -321,6 +341,7 @@ function filtrarTabla(q) {
 function toggleSidebar() { document.getElementById('sidebar').classList.toggle('collapsed'); }
 
 </script>
-<script src="../includes/auto_filter.js"></script>
+<script src="../includes/busqueda_servidor.js?v=1"></script>
+<script src="../includes/auto_filter.js?v=2"></script>
 </body>
 </html>

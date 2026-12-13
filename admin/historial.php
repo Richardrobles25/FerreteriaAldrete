@@ -16,6 +16,19 @@ $tipo        = is_scalar($_GET['tipo'] ?? null) ? $_GET['tipo'] : '';
 $sucursal    = intval(is_scalar($_GET['sucursal'] ?? null) ? $_GET['sucursal'] : 0);
 $busqueda    = trim(is_scalar($_GET['buscar'] ?? null) ? (string)$_GET['buscar'] : '');
 
+// [FIX-FILTROS-HISTORIAL] Solo fechas reales AAAA-MM-DD entre 2000 y 2100. Al teclear el año en el calendario el navegador
+// pasa por 0002, 0020, 0202... y cada uno se mandaba como filtro (resultados "muy diferentes"); una fecha invalida o
+// incompleta ahora se ignora. Tipo solo de la lista conocida.
+$fechaValidaHist = function ($f) {
+    if (!is_string($f) || !preg_match('/^(\d{4})-(\d{2})-(\d{2})$/', $f, $mF)) return '';
+    return (checkdate((int)$mF[2], (int)$mF[3], (int)$mF[1]) && (int)$mF[1] >= 2000 && (int)$mF[1] <= 2100) ? $f : '';
+};
+if (!in_array($tipo, ['Entrada', 'Salida', 'Ajuste', 'Transferencia'], true)) $tipo = '';
+$fechaInicio = $fechaValidaHist($fechaInicio);
+$fechaFin    = $fechaValidaHist($fechaFin);
+// Rango al reves (inicio despues del fin): se acomoda en vez de dar una lista vacia sin explicacion.
+if ($fechaInicio && $fechaFin && $fechaInicio > $fechaFin) { [$fechaInicio, $fechaFin] = [$fechaFin, $fechaInicio]; }
+
 $where  = "WHERE 1=1";
 $params = [];
 
@@ -24,7 +37,14 @@ if ($fechaInicio && $fechaFin)      { $where .= " AND DATE(m.created_at) BETWEEN
 elseif ($fechaInicio)               { $where .= " AND DATE(m.created_at) >= ?";                  $params[] = $fechaInicio; }
 elseif ($fechaFin)                  { $where .= " AND DATE(m.created_at) <= ?";                  $params[] = $fechaFin; }
 if ($tipo)                          { $where .= " AND m.tipo = ?";                               $params[] = $tipo; }
-if ($busqueda)                      { $where .= " AND p.nombre_producto LIKE ?";                 $params[] = '%'.$busqueda.'%'; }
+// [FIX-BUSQUEDA-HISTORIAL] Busca por nombre O codigo (el buscador viejo filtraba en pantalla cualquier texto de la fila,
+// incluido el codigo). addcslashes: un "%" o "_" escrito por el usuario se busca tal cual, no como comodin.
+// Varias palabras: cada una debe aparecer (en cualquier orden) en el nombre o en el codigo, p. ej. "blanco cemento".
+foreach (array_slice(preg_split('/\s+/u', $busqueda, -1, PREG_SPLIT_NO_EMPTY) ?: [], 0, 8) as $termBus) {
+    $likeBus = '%' . addcslashes($termBus, '%_\\') . '%';
+    $where  .= " AND (p.nombre_producto LIKE ? OR p.codigo LIKE ?)";
+    $params[] = $likeBus; $params[] = $likeBus;
+}
 
 // [FIX-MEDIO-F-07] "JOIN sucursales" era INNER: movimientos_inventario.sucursal_id es
 // nullable (ver cajero_devoluciones.php, que ya documenta registros viejos con sucursal_id
@@ -122,7 +142,8 @@ $stmtRes = $pdo->prepare("
 $stmtRes->execute($params);
 $resumen = $stmtRes->fetch(PDO::FETCH_ASSOC);
 
-$sucursales = $pdo->query("SELECT sucursal_id, nombre FROM sucursales WHERE activo = 1")->fetchAll(PDO::FETCH_ASSOC);
+// [FIX-FILTROS-HISTORIAL] Tambien las sucursales cerradas: su historial seguia sumando en "Todas" pero no se podia elegir sola.
+$sucursales = $pdo->query("SELECT sucursal_id, nombre, activo FROM sucursales ORDER BY activo DESC, nombre")->fetchAll(PDO::FETCH_ASSOC);
 ?>
 <!DOCTYPE html>
 <html lang="es">
@@ -226,7 +247,7 @@ $sucursales = $pdo->query("SELECT sucursal_id, nombre FROM sucursales WHERE acti
             <div class="filtros">
                 <div class="filtro-group">
                     <label>Buscar producto</label>
-                    <input type="text" name="buscar" placeholder="Nombre..." value="<?= htmlspecialchars($busqueda) ?>" style="width:160px;" oninput="filtrarTabla(this.value)" onkeydown="if(event.key==='Enter'){event.preventDefault();}" data-no-auto>
+                    <input type="text" name="buscar" placeholder="Nombre..." value="<?= htmlspecialchars($busqueda) ?>" style="width:160px;" title="Busca por nombre o código en todo el historial" data-busqueda-servidor data-no-auto>
                 </div>
                 <div class="filtro-group">
                     <label>Fecha inicio</label>
@@ -251,7 +272,7 @@ $sucursales = $pdo->query("SELECT sucursal_id, nombre FROM sucursales WHERE acti
                     <select name="sucursal">
                         <option value="0">Todas</option>
                         <?php foreach ($sucursales as $s): ?>
-                            <option value="<?= $s['sucursal_id'] ?>" <?= $sucursal===$s['sucursal_id']?'selected':'' ?>><?= htmlspecialchars($s['nombre']) ?></option>
+                            <option value="<?= $s['sucursal_id'] ?>" <?= $sucursal===intval($s['sucursal_id'])?'selected':'' ?>><?= htmlspecialchars($s['nombre']) ?><?= intval($s['activo']) ? '' : ' (cerrada)' ?></option>
                         <?php endforeach; ?>
                     </select>
                 </div>
@@ -260,6 +281,8 @@ $sucursales = $pdo->query("SELECT sucursal_id, nombre FROM sucursales WHERE acti
             </div>
         </form>
 
+        <!-- [FIX-BUSQUEDA-HISTORIAL] zona que se vuelve a pedir al servidor al escribir en "Buscar producto" -->
+        <div id="resultadosHistorial">
         <div class="stats">
             <div class="stat"><p>Entradas</p><h3><?= number_format($resumen['total_entradas'] ?? 0, 2) ?></h3></div>
             <div class="stat"><p>Salidas</p><h3><?= number_format($resumen['total_salidas'] ?? 0, 2) ?></h3></div>
@@ -302,9 +325,10 @@ $sucursales = $pdo->query("SELECT sucursal_id, nombre FROM sucursales WHERE acti
                 </tbody>
             </table>
             <?php else: ?>
-                <div class="sin-resultados">No hay movimientos registrados.</div>
+                <div class="sin-resultados">No hay movimientos con estos filtros.</div>
             <?php endif; ?>
         </div>
+        </div><!-- /resultadosHistorial -->
     </div>
 </div>
 
@@ -320,7 +344,8 @@ function filtrarTabla(q) {
 }
 function toggleSidebar() { document.getElementById('sidebar').classList.toggle('collapsed'); }
 </script>
-<script src="../includes/auto_filter.js"></script>
+<script src="../includes/busqueda_servidor.js?v=1"></script>
+<script src="../includes/auto_filter.js?v=2"></script>
 </body>
 </html>
 

@@ -5,6 +5,7 @@ session_start();
 require_once '../includes/auth.php';
 require_once '../includes/icons.php';
 require_once '../config/database.php';
+require_once '../includes/abonos_cancelacion.php';
 require_once '../includes/topbar_info.php';
 verificarSesion();
 verificarRol(['Administrador', 'Cajero', 'Inventario/Cajero']);
@@ -137,6 +138,7 @@ if (isset($_GET['get_abonos_cliente'])) {
     if ($cliente_id <= 0) { echo json_encode([]); exit(); }
     $stmt = $pdo->prepare("
         SELECT a.abono_id, a.folio AS folio_pago, DATE_FORMAT(a.created_at, '%Y%m') AS periodo_pago, a.monto, a.comision_terminal, a.metodo_pago, a.notas, a.created_at,
+               " . abonoSqlColsHistorial($pdo, intval($_SESSION['sucursal_id'])) . ",
                u.nombre_completo AS cajero,
                COALESCE(v.folio, CONCAT('Crédito #', cr.credito_id)) AS folio
         FROM abonos a
@@ -173,7 +175,7 @@ if (isset($_GET['ticket_abono'])) {
         $stmtTA = $pdo->prepare("
             SELECT a.abono_id, a.monto, a.comision_terminal, a.metodo_pago, a.notas,
                    a.monto_efectivo, a.monto_terminal, a.referencia_transferencia, a.saldo_despues,
-                   a.monto_recibido, a.folio_terminal,
+                   a.monto_recibido, a.folio_terminal, " . abonoSqlColCancelado($pdo) . ",
                    a.created_at, u.nombre_completo AS cajero, cl.nombre_completo AS cliente,
                    cl.cliente_id,
                    COALESCE(v.folio, CONCAT('Crédito #', cr.credito_id)) AS folio_venta
@@ -206,6 +208,8 @@ if (isset($_GET['ticket_abono'])) {
         $saldoTotalPendienteTA = round(floatval($stmtSaldoTotalTA->fetchColumn()), 2);
         echo json_encode([
             'folio'                    => $folioPago,
+            // [FEATURE-CANCELAR-ABONO] el comprobante de un pago cancelado se imprime marcado como CANCELADO
+            'cancelado'                => count(array_filter(array_column($filasTA, 'cancelado_en'))) > 0,
             'fecha_formateada'         => date('d/m/Y H:i', strtotime($primeraTA['created_at'])),
             'cajero'                   => $primeraTA['cajero'],
             'cliente'                  => $primeraTA['cliente'],
@@ -465,6 +469,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'regis
     exit();
 }
 
+// [FEATURE-CANCELAR-ABONO] Cancelar un pago dentro de sus primeras 24 horas (pagos recientes, resumen del pago y
+// la cancelacion). Toda la logica esta en includes/abonos_cancelacion.php, compartida por las 4 pantallas de pagos.
+manejarCancelacionAbonos($pdo, intval($_SESSION['sucursal_id']), $cajaAbiertaId, 'creditos');
+
 // AJAX: créditos activos de un cliente
 if (isset($_GET['get_creditos_cliente'])) {
     header('Content-Type: application/json');
@@ -476,7 +484,7 @@ if (isset($_GET['get_creditos_cliente'])) {
         $stmt = $pdo->prepare("
             SELECT cr.credito_id, cr.monto_total, cr.saldo_pendiente, cr.mora_acumulada, cr.estado,
                    cr.created_at, cr.fecha_limite,
-                   (SELECT COALESCE(SUM(a.monto), 0) FROM abonos a WHERE a.credito_id = cr.credito_id) AS total_abonado,
+                   (SELECT COALESCE(SUM(a.monto), 0) FROM abonos a WHERE a.credito_id = cr.credito_id" . abonoSqlVigente($pdo) . ") AS total_abonado,
                    v.folio, v.total AS total_venta, v.created_at AS fecha_venta,
                    GROUP_CONCAT(
                        CASE
@@ -870,6 +878,10 @@ $totales = $pdo->query("
         <!-- Tabla de clientes -->
         <div class="tabla-top">
             <input type="text" class="buscar-clientes" placeholder="Buscar cliente..." oninput="filtrarTabla(this.value)" autocomplete="off">
+            <?php if (abonosCancelacionDisponible($pdo)): ?>
+            <!-- [FEATURE-CANCELAR-ABONO] pagos de las ultimas 24 horas (para cancelar uno, aunque el cliente ya no deba nada) -->
+            <button type="button" class="btn-pagos-recientes" onclick="abAbrirPagosRecientes()">Pagos de las últimas 24 h</button>
+            <?php endif; ?>
         </div>
         <div class="tabla-wrapper">
             <table class="tabla-creditos" id="tablaFiltrable">
@@ -1408,13 +1420,22 @@ function cargarHistorialPagos(clienteId) {
                     const btnTicket = a.folio_pago
                         ? `<button type="button" class="btn-print-ticket" onclick="imprimirTicketAbono('${esc(a.folio_pago)}', '${esc(a.periodo_pago)}')">Ticket</button>`
                         : '';
-                    return `<tr>
-                        <td><span style="font-weight:700;color:#2e7d32;">$${parseFloat(a.monto).toFixed(2)}</span>${com>0?'<br><span style="font-size:11px;color:#1565c0;">+$'+com.toFixed(2)+' com.</span>':''}</td>
+                    // [FEATURE-CANCELAR-ABONO] un pago cancelado se queda en el historial, tachado; uno reciente
+                    // (menos de 24 horas, cobrado en esta sucursal) trae el boton para cancelarlo.
+                    const cancelado   = !!a.cancelado_en;
+                    const btnCancelar = (!cancelado && Number(a.cancelable) === 1)
+                        ? `<button type="button" class="btn-cancel-abono" onclick="abCancelarPago(${intval(a.abono_id)})">Cancelar</button>`
+                        : '';
+                    const notaCancel  = cancelado
+                        ? `<br><span class="abc-badge-cancel" title="${esc((a.cancelado_por_nombre ? 'Canceló ' + a.cancelado_por_nombre + ': ' : '') + (a.motivo_cancelacion || '')).replace(/"/g, '&quot;').replace(/'/g, '&#39;')}">Cancelado</span>`
+                        : '';
+                    return `<tr class="${cancelado ? 'abono-cancelado' : ''}">
+                        <td><span class="abono-monto" style="font-weight:700;color:#2e7d32;">$${parseFloat(a.monto).toFixed(2)}</span>${notaCancel}${com>0?'<br><span style="font-size:11px;color:#1565c0;">+$'+com.toFixed(2)+' com.</span>':''}</td>
                         <td><span class="badge ${badges[a.metodo_pago]||''}">${metodo}</span></td>
                         <td style="font-size:11px;color:#888;">${a.folio ? esc(a.folio) : '&mdash;'}</td>
                         <td style="font-size:11px;">${esc(a.cajero)}</td>
                         <td style="font-size:11px;color:#aaa;">${formatFecha(a.created_at)}</td>
-                        <td>${btnTicket}</td>
+                        <td style="white-space:nowrap;">${btnTicket}${btnCancelar}</td>
                     </tr>`;
                 }).join('') + '</tbody></table>';
         })
@@ -1475,6 +1496,7 @@ function generarTicketAbonoHTML(pago) {
     html += `
         <div class="t-linea"></div>
         <div class="t-centro t-bold">COMPROBANTE DE PAGO</div>
+        ${pago.cancelado ? '<div class="t-centro t-bold">*** PAGO CANCELADO ***</div>' : ''}
         <div class="t-linea"></div>
         <div class="t-fila"><span>Folio:</span><span>${esc(pago.folio)}</span></div>
         <div class="t-fila"><span>Fecha:</span><span>${esc(pago.fecha_formateada)}</span></div>
@@ -1824,6 +1846,9 @@ document.addEventListener('keydown', e => {
 });
 </script>
 <script src="../includes/seleccionar_cantidad.js"></script>
+<!-- [FEATURE-CANCELAR-ABONO] ventanas para cancelar un pago (compartidas por las 4 pantallas de pagos) -->
+<script>window.AB_CANCEL = { url: 'creditos.php', token: <?= json_encode($_SESSION['csrf_token'] ?? '') ?> };</script>
+<script src="../includes/abonos_cancelar.js?v=3"></script>
 <script src="../includes/anti_doble_envio.js"></script>
 </body>
 </html>

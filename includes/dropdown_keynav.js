@@ -59,7 +59,12 @@
         // El dropdown se re-renderiza por completo (innerHTML nuevo) en cada
         // tecla escrita -- sin esto, activeIndex quedaría apuntando a un <div>
         // que ya no existe o a la posición equivocada de la lista nueva.
-        new MutationObserver(function () { activeIndex = -1; }).observe(drop, { childList: true });
+        // Si el resaltado sigue ahí es que solo se agregaron renglones al final
+        // (BusquedaProductos.pintarPorPartes al ir bajando): se conserva.
+        new MutationObserver(function () {
+            var actual = items()[activeIndex];
+            if (!actual || !actual.style.boxShadow) activeIndex = -1;
+        }).observe(drop, { childList: true });
 
         input.addEventListener('keydown', function (e) {
             if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Enter' && e.key !== 'Escape') return;

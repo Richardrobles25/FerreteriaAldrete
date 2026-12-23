@@ -809,7 +809,7 @@ document.addEventListener('keydown', function (e) { if (e.key === 'Escape') cerr
 abrirModal();   // hubo un error al registrar: se reabre la ventana con lo que se habia capturado
 <?php endif; ?>
 </script>
-<script src="../includes/seleccionar_cantidad.js"></script>
+<script src="../includes/seleccionar_cantidad.js?v=2"></script>
 <script src="../includes/anti_doble_envio.js"></script>
 </body>
 </html>

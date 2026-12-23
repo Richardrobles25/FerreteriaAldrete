@@ -794,7 +794,7 @@ attachDropdownKeyNav(
     function () { document.getElementById('prodDropdown').style.display = 'none'; }
 );
 </script>
-<script src="../includes/seleccionar_cantidad.js"></script>
+<script src="../includes/seleccionar_cantidad.js?v=2"></script>
 <script src="../includes/anti_doble_envio.js"></script>
 </body>
 </html>

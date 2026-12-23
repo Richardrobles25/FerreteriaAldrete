@@ -1147,7 +1147,6 @@ if (!$cajaActualId) {
                             <label style="font-size:12px;color:#555;white-space:nowrap;">Cantidad:</label>
                             <input type="number" id="inputCantPend" min="1" step="1" value="1" inputmode="numeric"
                                 style="width:80px;padding:7px 10px;border:1px solid #ddd;border-radius:6px;font-size:13px;"
-                                oninput="sanitizarCantPend()"
                                 onkeydown="if(event.key==='Enter'){event.preventDefault();confirmarAgregarProdPend();}">
                             <span id="prodSelPendPrecio" style="font-size:12px;color:#14ace7;font-weight:600;"></span>
                             <button type="button" onclick="confirmarAgregarProdPend()"
@@ -1738,15 +1737,6 @@ function seleccionarProdPend(id, cantidadRapida) {
     if (cantidadRapida !== undefined && cantidadRapida !== null) inp.value = cantidadRapida;
     document.getElementById('prodSelPend').style.display = 'block';
     setTimeout(() => inp.select(), 50);
-}
-
-function sanitizarCantPend() {
-    if (!prodSelPendActual || prodSelPendActual.tipo === 'Suelto') return;
-    const inp = document.getElementById('inputCantPend');
-    if (inp.value !== '' && inp.value.includes('.')) {
-        const n = parseFloat(inp.value);
-        if (!isNaN(n)) inp.value = Math.floor(n) || '';
-    }
 }
 
 function confirmarAgregarProdPend() {
@@ -2849,7 +2839,7 @@ attachDropdownKeyNav(
     ocultarDropClientes
 );
 </script>
-<script src="../includes/seleccionar_cantidad.js"></script>
+<script src="../includes/seleccionar_cantidad.js?v=2"></script>
 <script src="../includes/anti_doble_envio.js"></script>
 </body>
 </html>

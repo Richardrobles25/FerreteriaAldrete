@@ -170,6 +170,9 @@ if (isset($_GET['get_productos_all'])) {
     ");
     $stmt->execute([$sucursalVista]);
     header('Content-Type: application/json');
+    // [FEATURE-BUSQUEDA-COMPLETA 2026-12-23] Con 8 mil productos el catalogo pesa casi 2 MB y el buscador no se habilita hasta
+    // que termina de bajar: comprimido viaja en la octava parte.
+    if (function_exists('ob_gzhandler') && !ini_get('zlib.output_compression')) ob_start('ob_gzhandler');
     echo json_encode($stmt->fetchAll(PDO::FETCH_ASSOC));
     exit();
 }
@@ -1177,6 +1180,9 @@ if (!$caja) {
     .busqueda-wrap input:focus { outline: none; border-color: #14ace7; }
     .dropdown-resultados { display: none; position: absolute; top: 100%; left: 0; right: 0; background: white; border: 1px solid #e8e8e8; border-radius: 6px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); z-index: 100; max-height: 280px; overflow-y: auto; margin-top: 2px; }
     .dropdown-resultados.visible { display: block; }
+    /* La lista de productos llega hasta abajo de la pantalla */
+    #dropdownProductos { max-height: max(280px, calc(100vh - 190px)); }
+    .resultado-total { padding: 6px 14px; background: #f7fafc; color: #667; font-size: 11px; font-weight: 600; border-bottom: 1px solid #eef1f4; }
     .resultado-item { padding: 10px 14px; cursor: pointer; border-bottom: 0.5px solid #f5f5f5; display: flex; justify-content: space-between; align-items: center; }
     .resultado-item:hover { background: #eef8ff; }
     .resultado-item:last-child { border-bottom: none; }
@@ -1761,6 +1767,7 @@ if (!$caja) {
     </div>
 </div>
 
+<script src="../includes/carrito_cantidad.js?v=1"></script>
 <script>
 const ICONS = <?= json_encode([
     'package'  => icono('package', '', 14),
@@ -2073,10 +2080,11 @@ function nombrePestaña(p) {
     return null;
 }
 
+let htmlPestañas = '';
 function renderPestañas() {
     const cont = document.getElementById('pestañasVentaBar');
     if (!cont) return;
-    cont.innerHTML = pestañas.map((p, idx) => {
+    const html = pestañas.map((p, idx) => {
         const activa   = idx === pestañaActivaIdx;
         const nombre   = nombrePestaña(p) || ('Venta ' + (idx + 1));
         const nItems   = (p.carrito || []).length;
@@ -2088,6 +2096,9 @@ function renderPestañas() {
     }).join('') + (pestañas.length < PESTAÑAS_MAX
         ? `<button type="button" class="pestaña-nueva" onclick="nuevaPestaña()" title="Nueva venta">+</button>`
         : '');
+    // [FIX-CANTIDAD-CARRITO 2026-12-23] Si nada cambio, la barra no se rehace: al escribir una cantidad y dar clic en otra
+    // pestaña se rehacia a la mitad de ese clic y no pasaba nada.
+    if (html !== htmlPestañas) cont.innerHTML = htmlPestañas = html;
 }
 
 function toggleSidebar() { document.getElementById('sidebar').classList.toggle('collapsed'); }
@@ -2240,14 +2251,22 @@ function aplicarModoScannerAlDOM(activo) {
 // que pierde el foco, salvo que el foco se haya ido a un modal de verdad
 // (Ver inventario / Movimiento de caja) o el propio modo scanner ya se haya
 // apagado (ej. al dar clic en el boton "Scanner" para salir).
-document.getElementById('inputScanner').addEventListener('blur', function() {
+//
+// [FIX-CANTIDAD-CARRITO 2026-12-23] Tampoco se reclama mientras el cajero esta en la
+// caja de cantidad de un renglon: antes el foco regresaba al lector a los 30 ms y lo
+// que escribia como cantidad caia en el campo del lector. Escanear ahi tambien
+// funciona (CarritoCantidad.alLeerCodigo) y al salir de la caja el foco regresa.
+function regresarFocoAlScanner() {
     if (!modoScannerActivo) return;
     setTimeout(() => {
         if (!modoScannerActivo) return;
         if (document.querySelector('.modal-overlay.visible, .modal-mov-overlay.visible')) return;
+        if (CarritoCantidad.escribiendo(document.getElementById('carritoBody'))) return;
         document.getElementById('inputScanner').focus();
     }, 30);
-});
+}
+document.getElementById('inputScanner').addEventListener('blur', regresarFocoAlScanner);
+document.getElementById('carritoBody').addEventListener('focusout', regresarFocoAlScanner);
 
 // Scanner: detecta Enter (mayoría de lectores envían Enter al final)
 document.getElementById('inputScanner').addEventListener('keydown', function(e) {
@@ -2317,6 +2336,24 @@ function procesarScan(codigo) {
         });
 }
 
+// [FIX-CANTIDAD-CARRITO 2026-12-23] Codigo leido con el cursor en la caja de cantidad de un
+// renglon: se agrega ese producto (igual que escanearlo en el buscador), no se toma como cantidad.
+CarritoCantidad.alLeerCodigo(document.getElementById('carritoBody'), codigo => {
+    if (modoScannerActivo) { procesarScan(codigo); return; }
+    const inp = document.getElementById('inputProducto');
+    inp.focus();
+    inp.value = codigo;
+    inp.dispatchEvent(new Event('input'));
+    inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', cancelable: true }));
+});
+// Enter en la cantidad: se aplica y el cursor queda listo para el siguiente producto.
+document.getElementById('carritoBody').addEventListener('keydown', function(e) {
+    if (e.key !== 'Enter' || e.defaultPrevented || !e.target.classList.contains('qty-input')) return;
+    e.preventDefault();
+    e.target.blur();
+    document.getElementById(modoScannerActivo ? 'inputScanner' : 'inputProducto').focus({ preventScroll: true });
+});
+
 // ── Búsqueda local: filtra productosGlobales y paquetesGlobales en JS ────────
 let toProd;
 // [FEATURE-BUSQUEDA-CODIGO] Cantidad pedida con la forma "4*codigo" mientras se busca (null = busqueda normal).
@@ -2328,6 +2365,8 @@ document.getElementById('inputProducto').addEventListener('input', function() {
 
     // Sin debounce pesado: 60ms solo para no disparar en cada tecla de un paste
     toProd = setTimeout(() => {
+        // El producto ya se agrego (escaneo + Enter) y el buscador se vacio: no volver a abrir la lista encima del carrito.
+        if (this.value.trim() !== val) return;
         let q = normalizar(val);
 
         // [FEATURE-BUSQUEDA-CODIGO] "4*1": se buscan los resultados por el codigo (1) y la cantidad (4)
@@ -2345,11 +2384,12 @@ document.getElementById('inputProducto').addEventListener('input', function() {
         // [FEATURE-BUSQUEDA-CODIGO] Ordenar por relevancia: codigo exacto, codigo que empieza con lo
         // escrito, nombre que empieza... (antes solo se tomaban los primeros 10 "que contienen" en el
         // orden del catalogo, y el producto cuyo codigo es justo el escrito podia quedar fuera).
-        const productos = BusquedaProductos.ordenar(productosGlobales, q, p => p.codigo, p => p.nombre_producto)
-            .slice(0, 10);
+        // [FEATURE-BUSQUEDA-COMPLETA 2026-12-23] Salen TODOS los que coinciden (antes solo 10), tambien con las
+        // palabras en otro orden o en plural; la lista se pinta por partes conforme se baja.
+        const productos = BusquedaProductos.ordenar(productosGlobales, q, p => p.codigo, p => p.nombre_producto, true);
 
         // Filtrar paquetes localmente y calcular disponibilidad
-        const paquetes = BusquedaProductos.ordenar(paquetesGlobales, q, paq => paq.codigo, paq => paq.nombre)
+        const paquetes = BusquedaProductos.ordenar(paquetesGlobales, q, paq => paq.codigo, paq => paq.nombre, true)
             .map(paq => {
                 const maxCombos = calcularStockComboAjustado(paq.productos);
                 return {
@@ -2451,14 +2491,18 @@ function mostrarResultadosCombinados(productos, paquetes) {
         </div>`;
     });
 
-    productos.forEach(p => {
+    if (productos.length > 10) html += `<div class="resultado-total">${productos.length} productos encontrados</div>`;
+    if (!productos.length && !paquetes.length) html += '<div style="padding:14px;text-align:center;color:#aaa;font-size:13px;">No se encontraron resultados</div>';
+
+    drop.classList.add('visible');   // antes de pintar: oculta no se puede regresar al principio de la lista
+    BusquedaProductos.pintarPorPartes(drop, html, productos, p => {
         // [FEATURE-PESTAÑAS-CARRITO] El badge muestra lo que ESTA pestaña puede usar de
         // verdad (stock real menos lo reservado en otras pestañas); agregarProducto()
         // recibe el stock BRUTO tal cual y hace su propio ajuste, para no descontar dos veces.
         const stockAjustado = stockDisponibleReal(p.producto_id, p.stock_actual);
         const cls   = stockAjustado > 0 ? 'stock-ok' : 'stock-bajo';
         const label = stockAjustado > 0 ? `Stock: ${parseFloat(stockAjustado).toFixed(p.tipo_venta==='Suelto'?3:0)}` : 'Sin stock';
-        html += `<div class="resultado-item"
+        return `<div class="resultado-item"
             onclick="agregarProducto(${p.producto_id},'${escAtribJs(p.nombre_producto)}',${p.precio_venta},${p.stock_actual},'${p.tipo_venta}',${parseFloat(p.precio_compra||0)},'${escAtribJs(p.unidad_medida||'')}',${parseFloat(p.precio_mayoreo||0)}${cantArg})">
             <div>
                 <div class="resultado-nombre">${esc(p.nombre_producto)}</div>
@@ -2470,10 +2514,6 @@ function mostrarResultadosCombinados(productos, paquetes) {
             </div>
         </div>`;
     });
-
-    if (!productos.length && !paquetes.length) html += '<div style="padding:14px;text-align:center;color:#aaa;font-size:13px;">No se encontraron resultados</div>';
-    drop.innerHTML = html;
-    drop.classList.add('visible');
 }
 
 // ── Agregar producto ─────────────────────────────────────────────────────────
@@ -2673,7 +2713,7 @@ function renderCarrito() {
     tabla.style.display = 'table';
     vacio.style.display = 'none';
 
-    body.innerHTML = carrito.map((item, i) => {
+    CarritoCantidad.pintar(body, carrito.map((item, i) => {
         // [FEATURE-PESTAÑAS-CARRITO] Refrescar el techo de "disponible" mostrado en cada
         // renglon con lo que otras pestañas tienen reservado AHORA (puede haber cambiado
         // desde que se agrego este renglon, sin que nadie tocara este carrito). El
@@ -2692,7 +2732,6 @@ function renderCarrito() {
                 <td>
                     <input class="qty-input" type="number" value="${item.cantidad}"
                         min="1" step="1" max="${item.stock}" inputmode="numeric"
-                        oninput="sanitizarCantCarrito(${i},this)"
                         onchange="cambiarCantidad(${i},this.value)">
                 </td>
                 <td><span class="stock-badge ${stockBadgeClass}">${item.stock} combo${item.stock !== 1 ? 's' : ''}</span></td>
@@ -2719,7 +2758,7 @@ function renderCarrito() {
                 ${tienePromo ? (() => {
                     const pctPromo   = ((1 - item.precio / item.precio_normal) * 100).toFixed(1);
                     const ahorroUnit = (item.precio_normal - item.precio).toFixed(2);
-                    const desc       = item.promo_desc ? ` · ${item.promo_desc}` : '';
+                    const desc       = item.promo_desc ? ` · ${esc(item.promo_desc)}` : '';
                     return `<div style="font-size:10px;color:#2e7d32;margin-top:2px;">${ICONS.tag} Promoción${desc} &nbsp;·&nbsp; -${pctPromo}% (-$${ahorroUnit}/u)</div>`;
                 })() : ''}
                 ${tieneMayoreo ? (() => {
@@ -2747,7 +2786,6 @@ function renderCarrito() {
                 <div style="display:flex;align-items:center;gap:5px;">
                     <input class="qty-input" type="number" value="${cantDisp}"
                         min="${qtyMin}" step="${qtyStep}" max="${item.stock}" inputmode="${qtyMode}"
-                        oninput="sanitizarCantCarrito(${i},this)"
                         onchange="cambiarCantidad(${i},this.value)">
                     ${item.unidad ? `<span style="font-size:11px;color:#888;white-space:nowrap;">${esc(item.unidad)}</span>` : ''}
                 </div>
@@ -2756,7 +2794,7 @@ function renderCarrito() {
             <td>$${(item.cantidad*precioFinal).toFixed(2)}</td>
             <td><button class="btn-eliminar-item" onclick="eliminarItem(${i})">Quitar</button></td>
         </tr>`;
-    }).join('');
+    }).join(''), carrito);
 }
 
 // ── Ajuste de precio por daño ────────────────────────────────────────────────
@@ -2981,19 +3019,12 @@ function actualizarPrecioAjuste(i, valor) {
     recalcularTodo();
 }
 
-function sanitizarCantCarrito(i, inp) {
-    if (carrito[i] && carrito[i].tipo !== 'Suelto') {
-        if (inp.value.includes('.')) {
-            const n = parseFloat(inp.value);
-            inp.value = !isNaN(n) ? Math.floor(n) || '' : '';
-        }
-    }
-}
-
 function cambiarCantidad(i, val) {
     resetPanelAjuste();
     const item     = carrito[i];
     const esSuelto = item.tipo === 'Suelto';
+    // [FIX-CANTIDAD-CARRITO 2026-12-23] Los decimales de un producto por pieza se quitan AQUI, al salir de la caja. Antes se
+    // quitaban en cada tecla y lo siguiente se pegaba al entero: "2.00" cobraba 20 piezas y "1.50" cobraba 10.
     let qty = esSuelto ? parseFloat(val) : parseInt(val);
     const minQty = esSuelto ? 0.001 : 1;
     // [FEATURE-PESTAÑAS-CARRITO] Techo recalculado EN VIVO (stock real de la sucursal
@@ -3010,8 +3041,12 @@ function cambiarCantidad(i, val) {
             idx !== i && it.tipo !== 'paquete' && it.producto_id === item.producto_id ? sum + parseFloat(it.cantidad) : sum, 0);
         maxQty = parseFloat((techoTotal - usadoOtros).toFixed(3));
         if (!esSuelto) maxQty = Math.floor(maxQty);
+        maxQty = Math.max(0, maxQty);   // el stock bajo mientras el producto estaba en dos renglones: nunca una cantidad negativa
     }
-    if (isNaN(qty) || qty < minQty) qty = minQty;
+    // Borrar el numero y salir de la caja (o dejar algo que no es un numero) ya no cobra 1 pieza sin avisar: se queda la
+    // cantidad que tenia.
+    if (isNaN(qty)) qty = parseFloat(item.cantidad);
+    if (qty < minQty) qty = minQty;
     if (qty > maxQty) {
         const dispMax = esSuelto ? maxQty.toFixed(3).replace(/\.?0+$/,'') : maxQty;
         alert('Stock máximo disponible: ' + dispMax);
@@ -4109,8 +4144,8 @@ document.querySelectorAll('.js-zero-default').forEach((input) => {
     renderCarrito();
 })();
 </script>
-<script src="../includes/busqueda_productos.js"></script>
-<script src="../includes/dropdown_keynav.js"></script>
+<script src="../includes/busqueda_productos.js?v=2"></script>
+<script src="../includes/dropdown_keynav.js?v=2"></script>
 <script>
 // [FEATURE-DROPDOWN-KEYNAV] Navegar los resultados de búsqueda con flechas y Enter.
 attachDropdownKeyNav(
@@ -4124,7 +4159,7 @@ attachDropdownKeyNav(
     function () { document.getElementById('dropdownClientes').classList.remove('visible'); }
 );
 </script>
-<script src="../includes/seleccionar_cantidad.js"></script>
+<script src="../includes/seleccionar_cantidad.js?v=2"></script>
 <script src="../includes/anti_doble_envio.js"></script>
 </body>
 </html>

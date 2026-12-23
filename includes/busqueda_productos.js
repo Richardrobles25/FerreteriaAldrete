@@ -13,6 +13,11 @@
  *        4  el nombre contiene lo escrito
  *    A igual relevancia se conserva el orden original de la lista (el sort es estable).
  *
+ *    Con porPalabras = true (carrito de Nueva venta) se agregan AL FINAL los que tienen todas las palabras escritas,
+ *    en cualquier orden y en singular o plural ("adaptador 1/2 macho", "adaptadores"):
+ *        5  cada palabra está al inicio de alguna palabra del nombre
+ *        6  las palabras están en cualquier parte del nombre (o del código)
+ *
  * 2) Captura rápida "cantidad*código": 4*1 = 4 piezas del producto con código 1.
  *
  * Todo se compara sin mayúsculas ni acentos (igual que el resto de los buscadores).
@@ -24,7 +29,9 @@
 
     // Puntaje de coincidencia (menor = mejor). q ya debe venir normalizado. Infinity = no coincide.
     function puntaje(codigo, nombre, q) {
-        var c = norm(codigo), n = norm(nombre);
+        return puntajeNormalizado(norm(codigo), norm(nombre), q);
+    }
+    function puntajeNormalizado(c, n, q) {
         if (q === '') return 5;
         if (c === q) return 0;
         if (c.indexOf(q) === 0) return 1;
@@ -34,16 +41,77 @@
         return Infinity;
     }
 
+    // Código y nombre ya normalizados de cada elemento: quitar acentos a todo el catálogo en cada tecla era casi todo el
+    // tiempo de la búsqueda. Si el texto del elemento cambia, se vuelve a calcular.
+    var yaNormalizado = new WeakMap();
+    function textosDe(item, codigo, nombre) {
+        var t = yaNormalizado.get(item);
+        if (!t || t.codigo !== codigo || t.nombre !== nombre) {
+            t = { codigo: codigo, nombre: nombre, c: norm(codigo), n: norm(nombre) };
+            yaNormalizado.set(item, t);
+        }
+        return t;
+    }
+
+    // Palabras de lo escrito, cada una con su singular: "adaptadores 1/2" -> [[adaptadores, adaptadore, adaptador], [1/2]].
+    // null si no aporta nada sobre la búsqueda normal (una sola palabra que no es plural).
+    function separarPalabras(q) {
+        var palabras = q.split(/\s+/).filter(Boolean).map(function (w) {
+            var formas = [w];
+            if (w.length >= 5 && /s$/.test(w)) formas.push(w.slice(0, -1));
+            if (w.length >= 6 && /es$/.test(w)) formas.push(w.slice(0, -2));
+            return formas;
+        });
+        return palabras.length > 1 || (palabras.length === 1 && palabras[0].length > 1) ? palabras : null;
+    }
+    function iniciaPalabra(n, w) {
+        for (var i = n.indexOf(w); i !== -1; i = n.indexOf(w, i + 1)) {
+            if (i === 0 || !/[a-z0-9]/.test(n.charAt(i - 1))) return true;
+        }
+        return false;
+    }
+    function puntajePorPalabras(t, palabras) {
+        var p = 5;
+        for (var i = 0; i < palabras.length; i++) {
+            var formas = palabras[i];
+            if (formas.some(function (w) { return iniciaPalabra(t.n, w); })) continue;
+            // En el código solo cuentan 3 letras o más: un "3" suelto está dentro de casi todos los códigos.
+            if (!formas.some(function (w) { return t.n.indexOf(w) !== -1 || (w.length >= 3 && t.c.indexOf(w) !== -1); })) return Infinity;
+            p = 6;
+        }
+        return p;
+    }
+
     // Filtra y ordena por relevancia. fnCodigo / fnNombre extraen los campos de cada elemento.
-    function ordenar(lista, q, fnCodigo, fnNombre) {
+    function ordenar(lista, q, fnCodigo, fnNombre, porPalabras) {
         var qn = norm(q);
+        var palabras = porPalabras ? separarPalabras(qn) : null;
         var puntuados = [];
         for (var i = 0; i < lista.length; i++) {
-            var p = puntaje(fnCodigo(lista[i]), fnNombre(lista[i]), qn);
+            var t = textosDe(lista[i], fnCodigo(lista[i]), fnNombre(lista[i]));
+            var p = puntajeNormalizado(t.c, t.n, qn);
+            if (p === Infinity && palabras) p = puntajePorPalabras(t, palabras);
             if (p !== Infinity) puntuados.push({ item: lista[i], p: p, i: i });
         }
         puntuados.sort(function (a, b) { return a.p - b.p || a.i - b.i; });
         return puntuados.map(function (x) { return x.item; });
+    }
+
+    // Pinta una lista larga por partes: el primer bloque de inmediato y los demás conforme se baja, para que buscar algo con
+    // cientos de resultados sea igual de rápido que con diez. inicio = html que va arriba; aHtml(elemento) = su renglón.
+    function pintarPorPartes(drop, inicio, lista, aHtml) {
+        var BLOQUE = 50, puestos = 0;
+        function siguiente() {
+            var parte = lista.slice(puestos, puestos + BLOQUE);
+            puestos += parte.length;
+            if (parte.length) drop.insertAdjacentHTML('beforeend', parte.map(aHtml).join(''));
+        }
+        drop.innerHTML = inicio;
+        drop.scrollTop = 0;
+        siguiente();
+        drop.onscroll = function () {
+            if (drop.scrollTop + drop.clientHeight > drop.scrollHeight - 600) siguiente();
+        };
     }
 
     // Primer elemento cuyo código es EXACTAMENTE el texto (sin mayúsculas ni acentos), o null.
@@ -117,6 +185,7 @@
         norm: norm,
         puntaje: puntaje,
         ordenar: ordenar,
+        pintarPorPartes: pintarPorPartes,
         buscarExacto: buscarExacto,
         parsearCantidadPorCodigo: parsearCantidadPorCodigo,
         hayResaltado: hayResaltado

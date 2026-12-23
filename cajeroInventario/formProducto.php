@@ -1034,7 +1034,7 @@ document.querySelectorAll('.prov-entrada').forEach(function (entrada) {
     }
 });
 </script>
-<script src="../includes/seleccionar_cantidad.js"></script>
+<script src="../includes/seleccionar_cantidad.js?v=2"></script>
 <script src="../includes/anti_doble_envio.js"></script>
 </body>
 </html>

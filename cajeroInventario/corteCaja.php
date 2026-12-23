@@ -382,7 +382,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     <div class="fila negativo"><span>- Retiros de caja (efectivo)</span><span>-$<?= number_format($totalRetiros,2) ?></span></div>
                     <?php endif; ?>
                     <?php if ($totalRetirosNoCash > 0): ?>
-                    <div class="fila" style="font-size:12px;color:#888;"><span><?= icono('arrow-down-left', '', 13) ?> Devoluciones antiguas terminal/transferencia <em style="font-size:11px;">(registros previos al cambio; no restan del físico)</em></span><span>-$<?= number_format($totalRetirosNoCash,2) ?></span></div>
+                    <div class="fila" style="font-size:12px;color:#888;"><span><?= icono('arrow-down-left', '', 13) ?> Cancelaciones de pagos con terminal/transferencia <em style="font-size:11px;">(y devoluciones antiguas; no restan del físico)</em></span><span>-$<?= number_format($totalRetirosNoCash,2) ?></span></div>
                     <?php endif; ?>
                     <div class="fila total-ef">
                         <span>Total esperado en caja</span>
@@ -497,7 +497,7 @@ function confirmarCierre() {
     return confirm('¿Confirmas el cierre de caja?');
 }
 </script>
-<script src="../includes/seleccionar_cantidad.js"></script>
+<script src="../includes/seleccionar_cantidad.js?v=2"></script>
 <script src="../includes/anti_doble_envio.js"></script>
 </body>
 </html>

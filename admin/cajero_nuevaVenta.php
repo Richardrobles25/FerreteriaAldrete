@@ -104,7 +104,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['movimiento_caja'])) {
     // o empezara igual, ese movimiento se clasificaria mal sin que nadie lo note. Se
     // neutraliza el texto libre para que nunca pueda coincidir con esas marcas reservadas.
     $notaMov = str_replace(['[Terminal]', '[Transferencia]'], ['(Terminal)', '(Transferencia)'], $notaMov);
-    foreach (['Pago crédito', 'Abono de crédito', 'Devolución folio', 'Cancelación devolución'] as $prefijoReservado) {
+    foreach (['Pago crédito', 'Abono de crédito', 'Devolución folio', 'Cancelación devolución', 'Cancelación pago crédito'] as $prefijoReservado) {
         if (mb_stripos($notaMov, $prefijoReservado) === 0) {
             $notaMov = 'Nota: ' . $notaMov;
             break;

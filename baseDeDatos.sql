@@ -269,6 +269,12 @@
         folio_terminal VARCHAR(100) DEFAULT NULL,
         notas TEXT,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        -- [FEATURE-CANCELAR-ABONO] Un pago se puede cancelar dentro de sus primeras 24 horas. No se borra:
+        -- se marca aqui (cuando, quien y por que) y deja de contar en lo abonado. Ver
+        -- includes/abonos_cancelacion.php y migracion_cancelar_abonos.sql.
+        cancelado_en DATETIME NULL,
+        cancelado_por INT UNSIGNED NULL,
+        motivo_cancelacion VARCHAR(255) NULL,
         KEY idx_abonos_folio (folio),
         KEY idx_abonos_caja (caja_id),
         FOREIGN KEY (credito_id) REFERENCES creditos(credito_id),

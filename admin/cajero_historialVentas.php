@@ -294,7 +294,12 @@ $movimientos = $stmtMov->fetchAll(PDO::FETCH_ASSOC);
 // suma monto_retiro_real por devolucion_id) — quedaba contado dos veces en pantalla. La
 // columna devolucion_id es la fuente de verdad real de si un movimiento pertenece a una
 // devolución, sin depender del texto de la nota.
-$esAbono = fn($m) => empty($m['devolucion_id']) && (str_starts_with($m['nota'] ?? '', 'Pago crédito') || str_starts_with($m['nota'] ?? '', 'Abono de crédito'));
+// [FEATURE-CANCELAR-ABONO] La cancelacion de un pago de credito (creditos.php, primeras 24 horas) registra un Retiro
+// cuya nota empieza con 'Cancelación pago crédito'. Se muestra junto a los abonos y se RESTA de sus totales, para
+// que "Abonos de crédito" refleje lo que de verdad quedo cobrado (pago +$500 y su cancelacion -$500 = $0).
+$esCancAbono = fn($m) => empty($m['devolucion_id']) && ($m['tipo'] ?? '') === 'Retiro' && str_starts_with($m['nota'] ?? '', 'Cancelación pago crédito');
+$signoAbono  = fn($m) => $esCancAbono($m) ? -1 : 1;
+$esAbono = fn($m) => $esCancAbono($m) || (empty($m['devolucion_id']) && (str_starts_with($m['nota'] ?? '', 'Pago crédito') || str_starts_with($m['nota'] ?? '', 'Abono de crédito')));
 $esDev   = fn($m) => !empty($m['devolucion_id']);
 $movAbonos    = array_values(array_filter($movimientos,  $esAbono));
 $movRegulares = array_values(array_filter($movimientos, fn($m) => !$esAbono($m) && !$esDev($m)));
@@ -395,14 +400,16 @@ foreach ($devolucionesMovTot as $dm) {
 }
 
 // Desglose de abonos de crédito por método
-$totalAbonosEf    = array_sum(array_column(array_filter($movAbonos, fn($m) =>  str_ends_with($m['nota'], '[Efectivo]')),      'monto'));
-$totalAbonosTerm  = array_sum(array_column(array_filter($movAbonos, fn($m) =>  str_ends_with($m['nota'], '[Terminal]')),      'monto'));
-$totalAbonosTrans = array_sum(array_column(array_filter($movAbonos, fn($m) =>  str_ends_with($m['nota'], '[Transferencia]')), 'monto'));
-$totalAbonosOtros = array_sum(array_column(array_filter($movAbonos, fn($m) =>
+// [FEATURE-CANCELAR-ABONO] cada movimiento suma con su signo: el pago suma, su cancelacion resta.
+$sumaAbonos = fn(callable $filtro) => round(array_sum(array_map(fn($m) => $signoAbono($m) * floatval($m['monto']), array_filter($movAbonos, $filtro))), 2);
+$totalAbonosEf    = $sumaAbonos(fn($m) => str_ends_with($m['nota'], '[Efectivo]'));
+$totalAbonosTerm  = $sumaAbonos(fn($m) => str_ends_with($m['nota'], '[Terminal]'));
+$totalAbonosTrans = $sumaAbonos(fn($m) => str_ends_with($m['nota'], '[Transferencia]'));
+$totalAbonosOtros = $sumaAbonos(fn($m) =>
     !str_ends_with($m['nota'], '[Efectivo]') &&
     !str_ends_with($m['nota'], '[Terminal]') &&
     !str_ends_with($m['nota'], '[Transferencia]')
-), 'monto'));
+);
 $totalAbonos = $totalAbonosEf + $totalAbonosTerm + $totalAbonosTrans + $totalAbonosOtros;
 
 // ── Datos de sucursal para el ticket ────────────────────────────────────────
@@ -800,29 +807,35 @@ $sucursalTicket = $stmtSuc->fetch(PDO::FETCH_ASSOC);
             </div>
 
             <!-- Desglose abonos de crédito -->
-            <?php if ($totalAbonos > 0): ?>
+            <?php
+            // [FEATURE-CANCELAR-ABONO] Al cancelar hoy un pago cobrado otro dia, el total del periodo (o el de un metodo)
+            // puede quedar negativo: tambien se muestra, con su signo, para que el desglose siempre sume el total.
+            $hayAbonos   = abs($totalAbonosEf) + abs($totalAbonosTerm) + abs($totalAbonosTrans) + abs($totalAbonosOtros) > 0.004;
+            $dineroAbono = fn($n) => ($n < 0 ? '-$' : '$') . number_format(abs($n), 2);
+            ?>
+            <?php if ($hayAbonos): ?>
             <div class="abonos-resumen">
                 <div class="abonos-resumen-header">
                     <div class="abonos-resumen-titulo">Abonos de crédito</div>
-                    <div class="abonos-resumen-total">+$<?= number_format($totalAbonos, 2) ?></div>
+                    <div class="abonos-resumen-total"<?= $totalAbonos < 0 ? ' style="color:#c0392b;"' : '' ?>><?= $totalAbonos < 0 ? '' : '+' ?><?= $dineroAbono($totalAbonos) ?></div>
                 </div>
                 <div class="abonos-stats">
-                    <?php if ($totalAbonosEf > 0): ?>
+                    <?php if (abs($totalAbonosEf) > 0.004): ?>
                     <div class="abono-stat">
                         <span>Efectivo</span>
-                        <strong style="color:#2e7d32;">$<?= number_format($totalAbonosEf, 2) ?></strong>
+                        <strong style="color:<?= $totalAbonosEf < 0 ? '#c0392b' : '#2e7d32' ?>;"><?= $dineroAbono($totalAbonosEf) ?></strong>
                     </div>
                     <?php endif; ?>
-                    <?php if ($totalAbonosTerm > 0): ?>
+                    <?php if (abs($totalAbonosTerm) > 0.004): ?>
                     <div class="abono-stat">
                         <span>Terminal</span>
-                        <strong style="color:#1565c0;">$<?= number_format($totalAbonosTerm, 2) ?></strong>
+                        <strong style="color:<?= $totalAbonosTerm < 0 ? '#c0392b' : '#1565c0' ?>;"><?= $dineroAbono($totalAbonosTerm) ?></strong>
                     </div>
                     <?php endif; ?>
-                    <?php if ($totalAbonosTrans > 0): ?>
+                    <?php if (abs($totalAbonosTrans) > 0.004): ?>
                     <div class="abono-stat">
                         <span>Transferencia</span>
-                        <strong style="color:#e65100;">$<?= number_format($totalAbonosTrans, 2) ?></strong>
+                        <strong style="color:<?= $totalAbonosTrans < 0 ? '#c0392b' : '#e65100' ?>;"><?= $dineroAbono($totalAbonosTrans) ?></strong>
                     </div>
                     <?php endif; ?>
                 </div>
@@ -859,8 +872,13 @@ $sucursalTicket = $stmtSuc->fetch(PDO::FETCH_ASSOC);
                             <td>
                                 <span class="badge" style="background:<?= $metColor ?>22;color:<?= $metColor ?>;"><?= $metTag ?></span>
                             </td>
+                            <?php if ($esCancAbono($m)): ?>
+                            <td style="font-weight:700;color:#c0392b;">-$<?= number_format($m['monto'], 2) ?></td>
+                            <?php else: ?>
                             <td style="font-weight:700;color:#2e7d32;">+$<?= number_format($m['monto'], 2) ?></td>
+                            <?php endif; ?>
                             <td>
+                                <?php if ($esCancAbono($m)): ?><span class="badge" style="background:#fdecea;color:#c0392b;">Pago cancelado</span><?php endif; ?>
                                 <div class="mov-nota"><?= htmlspecialchars($notaLimpia) ?></div>
                             </td>
                             <td style="font-size:12px;"><?= htmlspecialchars($m['cajero'] ?? '—') ?></td>

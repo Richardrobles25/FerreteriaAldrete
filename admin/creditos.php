@@ -5,6 +5,7 @@ session_start();
 require_once '../includes/auth.php';
 require_once '../includes/icons.php';
 require_once '../config/database.php';
+require_once '../includes/abonos_cancelacion.php';
 require_once __DIR__ . '/_admin_sidebar.php';
 verificarSesion();
 verificarRol(['Administrador']);
@@ -154,7 +155,7 @@ if (isset($_GET['exportar']) && in_array($_GET['exportar'], ['pdf','excel'])) {
         LEFT JOIN ventas v ON cr.venta_id = v.venta_id
         LEFT JOIN cajas ca ON v.caja_id = ca.caja_id
         LEFT JOIN sucursales s ON ca.sucursal_id = s.sucursal_id
-        LEFT JOIN abonos a ON cr.credito_id = a.credito_id
+        LEFT JOIN abonos a ON cr.credito_id = a.credito_id" . abonoSqlVigente($pdo) . "
         $where
         GROUP BY cr.credito_id, c.nombre_completo, c.telefono, cr.monto_total, cr.saldo_pendiente, cr.estado, cr.fecha_limite, cr.created_at, s.nombre
         ORDER BY (cr.estado='Vencido') DESC, (cr.estado='Activo') DESC, cr.created_at DESC
@@ -219,7 +220,7 @@ $stmt = $pdo->prepare("
     LEFT JOIN ventas v ON cr.venta_id = v.venta_id
     LEFT JOIN cajas ca ON v.caja_id = ca.caja_id
     LEFT JOIN sucursales s ON ca.sucursal_id = s.sucursal_id
-    LEFT JOIN abonos a ON cr.credito_id = a.credito_id
+    LEFT JOIN abonos a ON cr.credito_id = a.credito_id" . abonoSqlVigente($pdo) . "
     $where
     GROUP BY cr.credito_id, c.nombre_completo, c.telefono, c.limite_credito, v.created_at, s.nombre
     ORDER BY (cr.estado = 'Vencido') DESC, (cr.estado = 'Activo') DESC, cr.created_at DESC
@@ -287,7 +288,8 @@ $totales = $pdo->query("
 
 $resumenAbonos = $pdo->query("
     SELECT COUNT(*) AS total_abonos, COALESCE(SUM(monto), 0) AS monto_abonado
-    FROM abonos
+    FROM abonos a
+    WHERE 1=1" . abonoSqlVigente($pdo) . "
 ")->fetch(PDO::FETCH_ASSOC);
 
 $sucursales = $pdo->query("SELECT sucursal_id, nombre FROM sucursales WHERE activo = 1 ORDER BY nombre")->fetchAll(PDO::FETCH_ASSOC);

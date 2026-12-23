@@ -430,7 +430,7 @@ if (isset($_GET['cancelar_dev'])) {
         // vuelta inflaba el saldo mas alla de lo que realmente se debia antes de
         // devolver. La reduccion real que sufrio el saldo fue $totalDevuelto menos lo
         // que se reembolso en efectivo (montoRetiroOrig) — eso es lo que hay que restaurar.
-        $stmtCred = $pdo->prepare("SELECT credito_id, saldo_pendiente, estado FROM creditos WHERE venta_id = ? AND estado IN ('Activo','Vencido','Liquidado')");
+        $stmtCred = $pdo->prepare("SELECT credito_id, saldo_pendiente, estado FROM creditos WHERE venta_id = ? AND estado IN ('Activo','Vencido','Liquidado') FOR UPDATE");
         $stmtCred->execute([$dev['venta_id']]);
         $cred = $stmtCred->fetch(PDO::FETCH_ASSOC);
         if ($cred) {
@@ -440,7 +440,9 @@ if (isset($_GET['cancelar_dev'])) {
             // [FIX-MORA-QUINCENAL] Al cancelar la devolucion el saldo vuelve a subir, pero eso
             // no es un pago — si ya estaba "Vencido" debe seguir viendose "Vencido", no
             // resetearse a "Activo". Solo se saca de "Liquidado" (ya no aplica con saldo > 0).
-            $estadoRestaurado = $cred['estado'] === 'Liquidado' ? 'Activo' : $cred['estado'];
+            // [FIX-CANCELAR-DEV-CREDITO-EN-CERO] Si la devolucion se habia reembolsado toda en efectivo, el saldo no sube
+            // nada: el credito sigue Liquidado. Antes quedaba "Activo" debiendo $0 y el siguiente pago le ponia un abono de $0.
+            $estadoRestaurado = ($cred['estado'] === 'Liquidado' && $reduccionOriginal > 0.001) ? 'Activo' : $cred['estado'];
             $pdo->prepare("UPDATE creditos SET saldo_pendiente = saldo_pendiente + ?, estado = ? WHERE credito_id = ?")
                 ->execute([$reduccionOriginal, $estadoRestaurado, $cred['credito_id']]);
         }
@@ -1074,7 +1076,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     // El handler de cancelar_dev (mas arriba en este archivo) ya esperaba
                     // 'Liquidado' en su propia consulta -- esta es la unica que se habia quedado
                     // desactualizada.
-                    $stmtCred = $pdo->prepare("SELECT credito_id, saldo_pendiente, estado FROM creditos WHERE venta_id = ? AND estado IN ('Activo','Vencido','Liquidado')");
+                    // [FIX-DEVOLUCION-SALDO-SIN-CANDADO] FOR UPDATE: el saldo nuevo se calcula aqui y se guarda completo. Sin
+                    // candado, un abono (o la cancelacion de un abono) guardado por otra caja en ese mismo instante se perdia.
+                    $stmtCred = $pdo->prepare("SELECT credito_id, saldo_pendiente, estado FROM creditos WHERE venta_id = ? AND estado IN ('Activo','Vencido','Liquidado') FOR UPDATE");
                     $stmtCred->execute([$venta_id]);
                     $cred = $stmtCred->fetch(PDO::FETCH_ASSOC);
                     if ($cred) {
@@ -2016,7 +2020,7 @@ function prepararDevolucion() {
     return true;
 }
 </script>
-<script src="../includes/seleccionar_cantidad.js"></script>
+<script src="../includes/seleccionar_cantidad.js?v=2"></script>
 <script src="../includes/anti_doble_envio.js"></script>
 </body>
 </html>

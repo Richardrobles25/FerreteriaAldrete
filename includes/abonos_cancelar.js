@@ -155,7 +155,7 @@
 
         var lineas = (info.detalle || []).map(function (d) {
             var cambia = d.estado_actual !== d.estado_nuevo ? ' (vuelve a quedar ' + esc(d.estado_nuevo) + ')' : '';
-            return '<li><strong>' + esc(d.credito) + '</strong>: el saldo sube de ' + dinero(d.saldo_actual) + ' a <strong>' + dinero(d.saldo_nuevo) + '</strong>' + cambia + '</li>';
+            return '<li><strong>' + esc(d.credito) + '</strong>: el saldo sube de ' + dinero(d.saldo_actual) + ' a <strong>' + dinero(d.saldo_nuevo) + '</strong>' + (parseFloat(d.mora_perdonada) > 0 ? ' (ya sin ' + dinero(d.mora_perdonada) + ' de mora que se le había perdonado)' : '') + cambia + '</li>';
         }).join('');
         h += '<div class="abc-aviso abc-aviso-naranja"><strong>Al cancelar este pago:</strong><ul>' + lineas;
         if (parseFloat(info.retiro_efectivo) > 0) {

@@ -163,7 +163,7 @@ if (isset($_GET['ticket_abono'])) {
         // comprobante de un pago registrado en otra sucursal.
         $stmtTA = $pdo->prepare("
             SELECT a.abono_id, a.monto, a.comision_terminal, a.metodo_pago, a.notas,
-                   a.monto_efectivo, a.monto_terminal, a.referencia_transferencia, a.saldo_despues,
+                   a.monto_efectivo, a.monto_terminal, a.referencia_transferencia, " . abonoSqlSaldoDespues($pdo) . ",
                    a.monto_recibido, a.folio_terminal, " . abonoSqlColCancelado($pdo) . ",
                    a.created_at, u.nombre_completo AS cajero, cl.nombre_completo AS cliente,
                    cl.cliente_id,
@@ -518,7 +518,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'cance
         $insMC = $pdo->prepare("INSERT INTO mora_cancelaciones (credito_id, mora_id, usuario_id, monto, motivo) VALUES (?,?,?,?,?)");
         foreach ($ids as $id) {
             $ded = min(round(floatval($porId[$id]['monto']), 2), $restante);
-            if ($ded <= 0) continue;
+            // [FIX-MORA-PERDONADA-SIN-SALDO 2026-12-24] Aunque ya no quede saldo que descontar, la mora elegida queda anotada como
+            // perdonada (con $0): si despues se cancela un pago de este credito, no se le vuelve a cobrar.
             $insMC->execute([$cred_id_mora, $id, $_SESSION['usuario_id'], $ded, $motivoCancel]);
             $restante   = round($restante - $ded, 2);
             $descontado = round($descontado + $ded, 2);
@@ -1552,7 +1553,7 @@ function generarTicketAbonoHTML(pago) {
         <div class="t-linea"></div>
         <div class="t-fila"><span>Folio:</span><span>${esc(pago.folio)}</span></div>
         <div class="t-fila"><span>Fecha:</span><span>${esc(pago.fecha_formateada)}</span></div>
-        <div class="t-fila"><span>Cajero:</span><span>${esc(cajeroNombre)}</span></div>
+        <div class="t-fila"><span>Cajero:</span><span>${esc(pago.cajero || cajeroNombre)}</span></div>
         <div class="t-fila"><span>Cliente:</span><span>${esc(pago.cliente)}</span></div>
         <div class="t-linea"></div>
         <div class="t-fila t-bold"><span>Crédito</span><span>Abonado</span></div>
@@ -1896,10 +1897,10 @@ document.addEventListener('keydown', e => {
 abrirDetalles(<?= intval($deepLinkCliente['cliente_id']) ?>, <?= json_encode($deepLinkCliente['nombre_completo'], JSON_UNESCAPED_UNICODE) ?>);
 <?php endif; ?>
 </script>
-<script src="../includes/seleccionar_cantidad.js?v=2"></script>
+<script src="../includes/seleccionar_cantidad.js?v=3"></script>
 <!-- [FEATURE-CANCELAR-ABONO] ventanas para cancelar un pago (compartidas por las 4 pantallas de pagos) -->
 <script>window.AB_CANCEL = { url: 'abonos.php', token: <?= json_encode($_SESSION['csrf_token'] ?? '') ?> };</script>
-<script src="../includes/abonos_cancelar.js?v=4"></script>
+<script src="../includes/abonos_cancelar.js?v=5"></script>
 <script src="../includes/anti_doble_envio.js"></script>
 </body>
 </html>

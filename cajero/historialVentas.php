@@ -255,9 +255,20 @@ $esDev   = fn($m) => !empty($m['devolucion_id']);
 $movAbonos    = array_values(array_filter($movimientos,  $esAbono));
 $movRegulares = array_values(array_filter($movimientos, fn($m) => !$esAbono($m) && !$esDev($m)));
 
+// [FIX-TOTALES-500 2026-12-24] La lista muestra los ultimos 500 movimientos, pero los totales se sumaban sobre esa misma lista:
+// en un periodo con mas movimientos salian de menos. Los totales se calculan con todos los del periodo.
+$movAbonosTot = $movAbonos; $movRegularesTot = $movRegulares;
+if (count($movimientos) >= 500) {
+    $stmtMovTot = $pdo->prepare("SELECT m.tipo, m.monto, m.nota, m.devolucion_id FROM movimientos_caja m $whereM");
+    $stmtMovTot->execute($paramsM);
+    $movimientosTot  = $stmtMovTot->fetchAll(PDO::FETCH_ASSOC);
+    $movAbonosTot    = array_filter($movimientosTot, $esAbono);
+    $movRegularesTot = array_filter($movimientosTot, fn($m) => !$esAbono($m) && !$esDev($m));
+}
+
 // Totales regulares (retiros/ingresos manuales, sin abonos)
-$totalIngresos = array_sum(array_column(array_filter($movRegulares, fn($m) => $m['tipo']==='Ingreso'), 'monto'));
-$totalRetiros  = array_sum(array_column(array_filter($movRegulares, fn($m) => $m['tipo']==='Retiro'),  'monto'));
+$totalIngresos = array_sum(array_column(array_filter($movRegularesTot, fn($m) => $m['tipo']==='Ingreso'), 'monto'));
+$totalRetiros  = array_sum(array_column(array_filter($movRegularesTot, fn($m) => $m['tipo']==='Retiro'),  'monto'));
 
 // ── Movimientos de caja por devoluciones (directo desde tabla devoluciones) ──
 // Se consulta la tabla devoluciones en vez de movimientos_caja para garantizar
@@ -343,7 +354,7 @@ foreach ($devolucionesMovTot as $dm) {
 
 // Desglose de abonos de crédito por método
 // [FEATURE-CANCELAR-ABONO] cada movimiento suma con su signo: el pago suma, su cancelacion resta.
-$sumaAbonos = fn(callable $filtro) => round(array_sum(array_map(fn($m) => $signoAbono($m) * floatval($m['monto']), array_filter($movAbonos, $filtro))), 2);
+$sumaAbonos = fn(callable $filtro) => round(array_sum(array_map(fn($m) => $signoAbono($m) * floatval($m['monto']), array_filter($movAbonosTot, $filtro))), 2);
 $totalAbonosEf    = $sumaAbonos(fn($m) => str_ends_with($m['nota'], '[Efectivo]'));
 $totalAbonosTerm  = $sumaAbonos(fn($m) => str_ends_with($m['nota'], '[Terminal]'));
 $totalAbonosTrans = $sumaAbonos(fn($m) => str_ends_with($m['nota'], '[Transferencia]'));

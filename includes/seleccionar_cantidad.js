@@ -74,6 +74,8 @@
     // Ancho real de la flechita en ESTA computadora (cambia segun el sistema; 0 en celulares, donde no se dibuja): es lo que
     // se acorta una caja identica al quitarsela. 17 es el de Windows, para navegadores donde no se puede medir.
     var anchoFlechita = null;
+    var trasPaso = null;      // caja cuyo ultimo cambio fue un paso y en la que todavia no se escribe nada
+    var recienEnfocado = null; // caja que hay que seleccionar completa al soltar el clic
     function medirFlechita() {
         if (anchoFlechita !== null) return anchoFlechita;
         anchoFlechita = 17;
@@ -111,11 +113,18 @@
         var el = e.target;
         if (e.button !== 0 || !esNumerica(el)) return;
         var zona = zonaFlechita(el, e.clientX, e.clientY);
-        if (!zona) return;
+        if (!zona) {
+            // [FIX-CANTIDAD-PEGADA 2026-12-24] Despues de un paso (flechita o flecha del teclado) la caja ya tiene el cursor:
+            // un clic en el numero solo quitaba la seleccion y lo tecleado se pegaba (6 y un 8 = 86). Ese clic vuelve a
+            // seleccionar todo, como el primero. En el carrito, siempre que no se este a medio escribir la cantidad.
+            if (el === document.activeElement && (el === trasPaso || (el.classList.contains('qty-input') && !el._aMedioEscribir))) recienEnfocado = el;
+            return;
+        }
         e.preventDefault();                       // el clic en la flechita no mueve el cursor del texto
         if (document.activeElement !== el) el.focus();
         darPaso(el, zona === 1);
         seleccionar(el);
+        trasPaso = el;
     }, true);
     // Sobre la flechita, el puntero normal (sin esto se veria el cursor de texto).
     document.addEventListener('mousemove', function (e) {
@@ -132,20 +141,34 @@
         var el = e.target;
         if (el !== document.activeElement || !esNumerica(el)) return;
         el.readOnly = true;
-        requestAnimationFrame(function () { el.readOnly = false; });
+        girando = el;
+        requestAnimationFrame(soltarRueda);
     }, { capture: true, passive: true });
+    var girando = null;
+    function soltarRueda() {
+        if (girando) girando.readOnly = false;
+        girando = null;
+    }
+    // Lo que se teclea mientras la rueda sigue girando no se pierde: la caja vuelve a aceptar escritura antes de la tecla.
+    document.addEventListener('keydown', soltarRueda, true);
 
     // Con el teclado (flecha arriba / abajo) tambien es un paso por pulsacion, aunque se deje apretada.
     document.addEventListener('keydown', function (e) {
         var el = e.target;
         if ((e.key !== 'ArrowUp' && e.key !== 'ArrowDown') || !esNumerica(el)) return;
         if (e.repeat) e.preventDefault();
-        else seleccionarEnseguida(el);
+        else { seleccionarEnseguida(el); trasPaso = el; }
     }, true);
+    // Al escribir de verdad, el siguiente clic ya coloca el cursor normal (para corregir un digito), tambien cuando a la caja
+    // se llego con Tab o el foco lo puso la pantalla.
+    document.addEventListener('beforeinput', function () { trasPaso = null; recienEnfocado = null; }, true);
 
-    var recienEnfocado = null;
+    // Arrastrar el numero seleccionado de una caja y soltarlo en otra le cambiaba la cantidad a esa otra sin teclear nada.
+    document.addEventListener('dragstart', function (e) { if (esNumerica(e.target)) e.preventDefault(); }, true);
+    document.addEventListener('drop', function (e) { if (esNumerica(e.target)) e.preventDefault(); }, true);
 
     document.addEventListener('focusin', function (e) {
+        trasPaso = null;
         if (!esCajaCantidad(e.target)) return;
         recienEnfocado = e.target;
         seleccionar(e.target);

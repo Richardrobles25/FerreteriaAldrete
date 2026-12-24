@@ -927,7 +927,9 @@ if (isset($_GET['exportar']) && $_GET['exportar'] === 'excel') {
             ];
             foreach ($valores as $i => $v) {
                 $col = \PhpOffice\PhpSpreadsheet\Cell\Coordinate::stringFromColumnIndex($i + 1);
-                $sheetExp->setCellValue("{$col}{$fila}", $v);
+                // Un texto que empieza con "=" se guarda como texto, no como formula que Excel ejecute al abrir el archivo.
+                if (is_string($v) && strncmp($v, '=', 1) === 0) $sheetExp->setCellValueExplicit("{$col}{$fila}", $v, \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_STRING);
+                else $sheetExp->setCellValue("{$col}{$fila}", $v);
             }
         }
         $ultimaColExp = \PhpOffice\PhpSpreadsheet\Cell\Coordinate::stringFromColumnIndex(count($headersExp));
@@ -1426,7 +1428,7 @@ function confirmarEliminarTodosClientes() {
 }
 </script>
 <script src="../includes/auto_filter.js"></script>
-<script src="../includes/seleccionar_cantidad.js?v=2"></script>
+<script src="../includes/seleccionar_cantidad.js?v=3"></script>
 <script src="../includes/anti_doble_envio.js"></script>
 </body>
 </html>

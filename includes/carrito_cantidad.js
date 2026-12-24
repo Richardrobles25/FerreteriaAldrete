@@ -10,7 +10,8 @@
  * CarritoCantidad.alLeerCodigo(cuerpo, fn)
  *   El lector de codigo de barras "teclea" donde este el cursor. Si estaba en la caja de cantidad, el codigo quedaba como
  *   cantidad y el renglon se iba al stock maximo. Aqui se reconoce esa rafaga, la cantidad se queda como estaba y el
- *   codigo se entrega a fn para que se agregue el producto.
+ *   codigo se entrega a fn para que se agregue el producto. existe(codigo) dice si un codigo es exactamente el de un
+ *   producto o paquete: con eso se reconocen tambien los codigos cortos de los lectores lentos.
  *
  * CarritoCantidad.escribiendo(cuerpo)
  *   true si el cursor esta en una caja de cantidad del carrito.
@@ -82,6 +83,13 @@
         }, true);
     });
 
+    // Ctrl+Z no deshace una cantidad que ya se aplico: como la caja ya no se rehace, el navegador la regresaba a la anterior
+    // aunque el cursor estuviera en el buscador. Mientras se escribe la cantidad, si funciona.
+    document.addEventListener('beforeinput', function (e) {
+        if ((e.inputType === 'historyUndo' || e.inputType === 'historyRedo') && esCantidad(e.target)
+            && e.target.classList.contains('qty-input') && !e.target._aMedioEscribir) e.preventDefault();
+    }, true);
+
     function escribiendo(cuerpo) {
         return esCantidad(document.activeElement) && cuerpo.contains(document.activeElement);
     }
@@ -90,13 +98,17 @@
     var PAUSA_MAX = 150;            // ms: con mas pausa que esta entre dos teclas ya no es la misma lectura
     var SIN_ENTER = 200;            // ms de silencio para dar por terminada la lectura de un lector que no manda Enter
 
-    function alLeerCodigo(cuerpo, fn) {
+    function alLeerCodigo(cuerpo, fn, existe) {
         var codigo = '', primera = 0, ultima = 0, caja = null, antes = '', espera = null;
 
         function esLectura(fin, conEnter) {
             var ritmo = (fin - primera) / (conEnter ? codigo.length : codigo.length - 1);
             if (codigo.length >= 8) return ritmo <= 80 || /^\d+$/.test(codigo);   // nadie vende 10 millones de piezas
-            return codigo.length >= (conEnter ? 4 : 6) && ritmo <= 35;
+            if (codigo.length < 4) return false;
+            // [FIX-CODIGO-CORTO 2026-12-24] Un codigo de 4 a 7 caracteres leido a 40-60 ms por tecla se tomaba como cantidad y el
+            // renglon se iba al stock maximo. A ese ritmo solo cuenta como lectura si es el codigo exacto de un producto.
+            return (ritmo <= 35 && codigo.length >= (conEnter ? 4 : 6)) ||
+                (ritmo <= (codigo.length > 4 ? 100 : 70) && !!existe && existe(codigo));
         }
         function entregar() {
             var leido = codigo;

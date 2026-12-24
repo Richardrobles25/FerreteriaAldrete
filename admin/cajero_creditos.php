@@ -181,7 +181,7 @@ if (isset($_GET['ticket_abono'])) {
         // comprobante de un pago registrado en otra sucursal.
         $stmtTA = $pdo->prepare("
             SELECT a.abono_id, a.monto, a.comision_terminal, a.metodo_pago, a.notas,
-                   a.monto_efectivo, a.monto_terminal, a.referencia_transferencia, a.saldo_despues,
+                   a.monto_efectivo, a.monto_terminal, a.referencia_transferencia, " . abonoSqlSaldoDespues($pdo) . ",
                    a.monto_recibido, a.folio_terminal, " . abonoSqlColCancelado($pdo) . ",
                    a.created_at, u.nombre_completo AS cajero, cl.nombre_completo AS cliente,
                    cl.cliente_id,
@@ -1444,7 +1444,7 @@ function generarTicketAbonoHTML(pago) {
         <div class="t-linea"></div>
         <div class="t-fila"><span>Folio:</span><span>${esc(pago.folio)}</span></div>
         <div class="t-fila"><span>Fecha:</span><span>${esc(pago.fecha_formateada)}</span></div>
-        <div class="t-fila"><span>Cajero:</span><span>${esc(cajeroNombre)}</span></div>
+        <div class="t-fila"><span>Cajero:</span><span>${esc(pago.cajero || cajeroNombre)}</span></div>
         <div class="t-fila"><span>Cliente:</span><span>${esc(pago.cliente)}</span></div>
         <div class="t-linea"></div>
         <div class="t-fila t-bold"><span>Crédito</span><span>Abonado</span></div>
@@ -1785,10 +1785,10 @@ document.addEventListener('keydown', e => {
     cerrarModal();
 });
 </script>
-<script src="../includes/seleccionar_cantidad.js?v=2"></script>
+<script src="../includes/seleccionar_cantidad.js?v=3"></script>
 <!-- [FEATURE-CANCELAR-ABONO] ventanas para cancelar un pago (compartidas por las 4 pantallas de pagos) -->
 <script>window.AB_CANCEL = { url: 'cajero_creditos.php', token: <?= json_encode($_SESSION['csrf_token'] ?? '') ?> };</script>
-<script src="../includes/abonos_cancelar.js?v=4"></script>
+<script src="../includes/abonos_cancelar.js?v=5"></script>
 <script src="../includes/anti_doble_envio.js"></script>
 </body>
 </html>

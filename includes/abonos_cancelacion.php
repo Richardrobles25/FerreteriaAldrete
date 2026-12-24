@@ -34,7 +34,7 @@ function abonosCancelacionDisponible(PDO $pdo): bool {
     static $disponible = null;
     if ($disponible === null) {
         try {
-            $disponible = (bool)$pdo->query("SHOW COLUMNS FROM abonos LIKE 'cancelado_en'")->fetch(PDO::FETCH_NUM);
+            $disponible = count($pdo->query("SHOW COLUMNS FROM abonos WHERE Field IN ('cancelado_en','cancelado_por','motivo_cancelacion')")->fetchAll()) === 3;
         } catch (\Throwable $e) {
             $disponible = false;
         }
@@ -60,6 +60,16 @@ function abonoSqlColsHistorial(PDO $pdo, int $sucursalId, string $alias = 'a'): 
                (SELECT uc.nombre_completo FROM usuarios uc WHERE uc.usuario_id = {$alias}.cancelado_por) AS cancelado_por_nombre,
                ({$alias}.cancelado_en IS NULL AND {$alias}.sucursal_id = {$suc}
                 AND TIMESTAMPDIFF(SECOND, {$alias}.created_at, NOW()) < " . ABONO_CANCEL_SEGUNDOS . ") AS cancelable";
+}
+
+/**
+ * Saldo que quedo despues de un pago, para reimprimir su comprobante. La foto guardada (saldo_despues) contaba tambien los pagos
+ * anteriores que despues se cancelaron: sin sumarlos de nuevo, el comprobante decia LIQUIDADO con el credito todavia debiendo.
+ */
+function abonoSqlSaldoDespues(PDO $pdo, string $alias = 'a'): string {
+    if (!abonosCancelacionDisponible($pdo)) return "{$alias}.saldo_despues";
+    return "({$alias}.saldo_despues + (SELECT COALESCE(SUM(ax.monto), 0) FROM abonos ax WHERE ax.credito_id = {$alias}.credito_id
+                    AND ax.abono_id < {$alias}.abono_id AND ax.cancelado_en >= {$alias}.created_at)) AS saldo_despues";
 }
 
 /** Columna extra para el comprobante: fecha de cancelacion (NULL si el pago sigue vigente). */
@@ -229,6 +239,24 @@ function abonoCancelMoraVisible(PDO $pdo, array $cred, array $idsPago): float {
     return round(floatval($ultima['monto']), 2);
 }
 
+/**
+ * Mora que el Administrador perdono solo en parte: perdonar descuenta como mucho lo que el credito debia en ese momento, asi
+ * que si el cliente ya habia pagado casi todo, el resto de la mora se quedo cobrado dentro de su pago. Al cancelar ese pago la
+ * deuda regresa y ese resto tambien debe quedar perdonado. Devuelve [['id' => cancelacion_id, 'falta' => monto], ...].
+ */
+function abonoCancelMoraPorPerdonar(PDO $pdo, int $creditoId): array {
+    $st = $pdo->prepare("
+        SELECT MAX(mc.cancelacion_id) AS id, mm.monto - SUM(mc.monto) AS falta
+        FROM movimientos_mora mm
+        JOIN mora_cancelaciones mc ON mc.mora_id = mm.mora_id AND mc.credito_id = mm.credito_id
+        WHERE mm.credito_id = ?
+        GROUP BY mm.mora_id, mm.monto
+        HAVING falta > 0.004
+        ORDER BY mm.mora_id ASC");
+    $st->execute([$creditoId]);
+    return array_map(fn($r) => ['id' => intval($r['id']), 'falta' => round(floatval($r['falta']), 2)], $st->fetchAll(PDO::FETCH_ASSOC));
+}
+
 /** Etiqueta de un credito como la muestran las pantallas: "Folio 0123" o "Crédito #45". */
 function abonoCancelEtiquetas(PDO $pdo, array $creditoIds): array {
     $creditoIds = array_values(array_unique(array_map('intval', $creditoIds)));
@@ -268,6 +296,7 @@ function abonoCancelInfo(PDO $pdo, int $abonoId, int $sucursalId, $cajaAbiertaId
     }
     $detalle  = [];
     $saldos   = [];
+    $perdones = [];
     foreach ($filas as $f) {
         // Renglon de $0 (un credito que ya no debia nada cuando se hizo el pago): cancelar no le cambia nada, no se muestra.
         if (round(floatval($f['monto']), 2) <= 0) continue;
@@ -282,14 +311,23 @@ function abonoCancelInfo(PDO $pdo, int $abonoId, int $sucursalId, $cajaAbiertaId
         }
         $antes = $saldos[$cid] ?? round(floatval($c['saldo_pendiente']), 2);
         $nuevo = round($antes + floatval($f['monto']), 2);
+        $perdonada = 0.0;
+        $perdones[$cid] = $perdones[$cid] ?? abonoCancelMoraPorPerdonar($pdo, $cid);
+        foreach ($perdones[$cid] as $k => $p) {
+            $ded = min($p['falta'], $nuevo);
+            $perdones[$cid][$k]['falta'] = round($p['falta'] - $ded, 2);
+            $nuevo     = round($nuevo - $ded, 2);
+            $perdonada = round($perdonada + $ded, 2);
+        }
         $saldos[$cid] = $nuevo;
         $detalle[] = [
             'credito'       => $etiquetas[$cid] ?? ('Crédito #' . $cid),
             'monto'         => round(floatval($f['monto']), 2),
             'saldo_actual'  => $antes,
             'saldo_nuevo'   => $nuevo,
+            'mora_perdonada' => $perdonada,
             'estado_actual' => $c['estado'],
-            'estado_nuevo'  => abonoCancelEstadoRestaurado($pdo, $c),
+            'estado_nuevo'  => $nuevo <= 0.001 ? 'Liquidado' : abonoCancelEstadoRestaurado($pdo, $c),
         ];
     }
     if (!$detalle) $motivoNo = $motivoNo ?? 'Este pago no tiene monto que cancelar.';
@@ -396,7 +434,7 @@ function cancelarPagoCredito(PDO $pdo, int $abonoId, string $motivo, int $usuari
     if ($motivo === '') throw new Exception('Escribe el motivo de la cancelación.');
     if (mb_strlen($motivo) > 200) throw new Exception('El motivo no puede pasar de 200 caracteres.');
     if (textoConEmoji($motivo)) throw new Exception('El motivo no puede llevar emojis.');
-    if (!$cajaAbiertaId) throw new Exception('No hay caja abierta. Abre la caja antes de cancelar un pago.');
+    if (!$cajaAbiertaId) throw new Exception('No hay caja abierta en esta sucursal. Abre la caja antes de cancelar un pago.');
 
     // Lectura sin candado para saber de que cliente es y que filas forman el pago. Un pago se guarda completo
     // en una sola transaccion, asi que el grupo que se lee aqui ya esta entero.
@@ -413,8 +451,8 @@ function cancelarPagoCredito(PDO $pdo, int $abonoId, string $motivo, int $usuari
         // espere, y no choca con el que toma por su cuenta cada pago o venta al guardar su caja_id (llave foranea). Con
         // el exclusivo, un pago del mismo cliente en esa misma caja y en el mismo instante terminaba en abrazo mortal
         // (error 1213) y la cancelacion se rechazaba con "Intenta de nuevo".
-        $sCaja = $pdo->prepare("SELECT caja_id FROM cajas WHERE caja_id = ? AND usuario_id = ? AND estado = 'Abierta' LOCK IN SHARE MODE");
-        $sCaja->execute([intval($cajaAbiertaId), $usuarioId]);
+        $sCaja = $pdo->prepare("SELECT caja_id FROM cajas WHERE caja_id = ? AND usuario_id = ? AND sucursal_id = ? AND estado = 'Abierta' LOCK IN SHARE MODE");
+        $sCaja->execute([intval($cajaAbiertaId), $usuarioId, $sucursalId]);
         if (!$sCaja->fetchColumn()) throw new Exception('Tu caja ya no está abierta. Abre la caja antes de cancelar un pago.');
 
         $sCred = $pdo->prepare("SELECT credito_id, cliente_id, venta_id, saldo_pendiente, estado, fecha_limite, mora_acumulada FROM creditos WHERE cliente_id = ? ORDER BY created_at ASC FOR UPDATE");
@@ -456,6 +494,14 @@ function cancelarPagoCredito(PDO $pdo, int $abonoId, string $motivo, int $usuari
             $nuevoEstado = abonoCancelEstadoRestaurado($pdo, $c);
             $moraVisible = round(floatval($c['mora_acumulada']), 2);
             if ($moraVisible <= 0.004) $moraVisible = abonoCancelMoraVisible($pdo, $c, $idsPago);
+            // [FIX-CANCELAR-ABONO-MORA-PERDONADA] La mora que ya se le habia perdonado no se le vuelve a cobrar.
+            foreach (abonoCancelMoraPorPerdonar($pdo, $cid) as $p) {
+                $ded = min($p['falta'], $nuevoSaldo);
+                if ($ded <= 0) break;
+                $pdo->prepare("UPDATE mora_cancelaciones SET monto = monto + ? WHERE cancelacion_id = ?")->execute([$ded, $p['id']]);
+                $nuevoSaldo = round($nuevoSaldo - $ded, 2);
+            }
+            if ($nuevoSaldo <= 0.001) { $nuevoEstado = 'Liquidado'; $moraVisible = 0.0; }
             $updCred->execute([$nuevoSaldo, $nuevoEstado, $moraVisible, $cid]);
             // Si el mismo credito apareciera en dos filas del pago, la segunda parte del saldo ya actualizado.
             $creditos[$cid]['saldo_pendiente'] = $nuevoSaldo;
@@ -499,6 +545,13 @@ function cancelarPagoCredito(PDO $pdo, int $abonoId, string $motivo, int $usuari
     }
 }
 
+/** Quita del motivo los caracteres que no se ven (espacios especiales, de ancho cero...): si solo habia de esos, queda vacio. */
+function abonoCancelLimpiarMotivo(string $motivo): string {
+    if (!mb_check_encoding($motivo, 'UTF-8')) return '';
+    $motivo = preg_replace('/[\p{Z}\x{2800}\x{3164}\x{115F}\x{1160}\x{FFA0}]/u', ' ', $motivo);
+    return trim(preg_replace('/[^\P{C}\r\n\t]/u', '', $motivo));
+}
+
 /**
  * Atiende las 3 peticiones AJAX de la cancelacion y termina la peticion si era una de ellas. Cada pantalla la
  * llama con SU sucursal y SU caja abierta, junto a sus demas bloques AJAX (antes del redirect por falta de caja,
@@ -515,6 +568,13 @@ function manejarCancelacionAbonos(PDO $pdo, int $sucursalId, $cajaAbiertaId, str
     if (!$esPost && !$esRecientes && !$esInfo) return;
 
     header('Content-Type: application/json');
+    // [FIX-CANCELAR-ABONO-CAJA-SUCURSAL] El retiro va a la caja que el usuario tiene abierta EN ESTA sucursal. Las pantallas de
+    // cajero buscan la caja solo por usuario: si la tenia abierta en otra, el retiro caia alla y descuadraba ese corte.
+    if ($sucursalId > 0) {
+        $sc = $pdo->prepare("SELECT caja_id FROM cajas WHERE usuario_id = ? AND sucursal_id = ? AND estado = 'Abierta' LIMIT 1");
+        $sc->execute([intval($_SESSION['usuario_id']), $sucursalId]);
+        $cajaAbiertaId = $sc->fetchColumn() ?: null;
+    }
     $noActiva = 'La cancelación de pagos todavía no está activada en este sistema. Avisa al administrador.';
     try {
         if ($esPost) {
@@ -523,7 +583,7 @@ function manejarCancelacionAbonos(PDO $pdo, int $sucursalId, $cajaAbiertaId, str
                 exit();
             }
             $abonoId = (is_scalar($_POST['abono_id'] ?? null) && ctype_digit((string)$_POST['abono_id'])) ? intval($_POST['abono_id']) : 0;
-            $motivo  = is_scalar($_POST['motivo'] ?? null) ? trim((string)$_POST['motivo']) : '';
+            $motivo  = is_scalar($_POST['motivo'] ?? null) ? abonoCancelLimpiarMotivo((string)$_POST['motivo']) : '';
             // Si MySQL detecta un choque de candados con otra operacion (1213) o una espera demasiado larga (1205), ya
             // deshizo completo este intento: se repite solo, hasta 3 veces, sin molestar al cajero.
             for ($intento = 1; ; $intento++) {

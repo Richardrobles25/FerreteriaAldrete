@@ -1811,7 +1811,7 @@ if (!$caja) {
     </div>
 </div>
 
-<script src="../includes/carrito_cantidad.js?v=1"></script>
+<script src="../includes/carrito_cantidad.js?v=2"></script>
 <script>
 const ICONS = <?= json_encode([
     'package'  => icono('package', '', 14),
@@ -2396,6 +2396,17 @@ CarritoCantidad.alLeerCodigo(document.getElementById('carritoBody'), codigo => {
     inp.value = codigo;
     inp.dispatchEvent(new Event('input'));
     inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', cancelable: true }));
+}, codigo => !!(BusquedaProductos.buscarExacto(productosGlobales, codigo, p => p.codigo)
+             || BusquedaProductos.buscarExacto(paquetesGlobales, codigo, p => p.codigo)));
+// Tab en la cantidad: pasa a la cantidad del siguiente renglon (Shift+Tab, a la del anterior) y, si no hay mas, hace lo
+// mismo que Enter. Antes el cursor caia en "Quitar" y el siguiente Enter o escaneo borraba el producto.
+document.getElementById('carritoBody').addEventListener('keydown', function(e) {
+    if (e.key !== 'Tab' || e.defaultPrevented || !e.target.classList.contains('qty-input')) return;
+    e.preventDefault();
+    const cajas = Array.from(this.querySelectorAll('.qty-input'));
+    const otra  = cajas[cajas.indexOf(e.target) + (e.shiftKey ? -1 : 1)];
+    e.target.blur();
+    (otra || document.getElementById(modoScannerActivo ? 'inputScanner' : 'inputProducto')).focus({ preventScroll: !otra });
 });
 // Enter en la cantidad: se aplica y el cursor queda listo para el siguiente producto.
 document.getElementById('carritoBody').addEventListener('keydown', function(e) {
@@ -2481,9 +2492,20 @@ document.getElementById('inputProducto').addEventListener('keydown', function(e)
     const val = this.value.trim();
     if (!val) return;
     const r = resolverCodigoRapido(val);
-    if (!r) return;                       // no es un codigo exacto ni cantidad*codigo: todo como siempre
+    if (!r) {                             // no es un codigo exacto ni cantidad*codigo: todo como siempre
+        // [FIX-CODIGO-NO-EXISTE 2026-12-24] Si no hay ningun resultado, lo escrito queda seleccionado para que la siguiente lectura
+        // lo reemplace. Antes el codigo siguiente se pegaba al que no existia y tampoco se agregaba.
+        setTimeout(() => {
+            if (this.value.trim() !== val || document.activeElement !== this) return;
+            if (document.querySelector('#dropdownProductos.visible [onclick]')) return;
+            this.select();
+            mostrarNotifTemporal(`${ICONS.warning} No se encontró ningún producto con "${esc(val)}"`, 'error', 4000);
+        }, 90);
+        return;
+    }
     e.preventDefault();
     if (r.noExiste) {
+        this.select();
         mostrarNotifTemporal(`${ICONS.warning} No existe ningún producto con el código "${esc(r.noExiste)}"`, 'error', 4000);
         return;
     }
@@ -2698,7 +2720,10 @@ function agregarPaquete(paq, cantidadCombos) {
         alert('Solo hay stock para ' + maxCombos + ' combo(s) de "' + paq.nombre + '".');
         return false;
     }
-    if (cantidadCombos !== undefined && cantidadCombos !== null) {
+    // [FIX-PAQUETE-REPETIDO 2026-12-24] El mismo paquete agregado otra vez se suma a su renglon. Antes quedaba en dos renglones y la
+    // venta no se podia cobrar ("El paquete del carrito está incompleto").
+    const mismoPaquete = carrito.find(i => i.tipo === 'paquete' && parseInt(i.paquete_id) === parseInt(paq.paquete_id));
+    if (mismoPaquete || (cantidadCombos !== undefined && cantidadCombos !== null)) {
         // maxCombos es el techo TOTAL del paquete: lo que ya hay de este mismo paquete en el carrito cuenta.
         const yaEnCarrito = carrito.filter(i => i.tipo === 'paquete' && parseInt(i.paquete_id) === parseInt(paq.paquete_id))
             .reduce((s, i) => s + parseFloat(i.cantidad), 0);
@@ -2728,7 +2753,8 @@ function agregarPaquete(paq, cantidadCombos) {
         });
     });
     carrito = carrito.filter(i => i.tipo === 'paquete' || i.cantidad > 0.0009);
-    carrito.push({
+    if (mismoPaquete) mismoPaquete.cantidad = parseFloat(mismoPaquete.cantidad) + nCombos;
+    else carrito.push({
         producto_id:       null,
         paquete_id:        parseInt(paq.paquete_id),
         nombre:            paq.nombre,
@@ -3076,7 +3102,8 @@ function cambiarCantidad(i, val) {
     const esSuelto = item.tipo === 'Suelto';
     // [FIX-CANTIDAD-CARRITO 2026-12-23] Los decimales de un producto por pieza se quitan AQUI, al salir de la caja. Antes se
     // quitaban en cada tecla y lo siguiente se pegaba al entero: "2.00" cobraba 20 piezas y "1.50" cobraba 10.
-    let qty = esSuelto ? parseFloat(val) : parseInt(val);
+    // A granel, 3 decimales (los que guarda la venta): con mas, el total se calculaba con una cantidad distinta a la que se ve.
+    let qty = esSuelto ? Math.round(parseFloat(val) * 1000) / 1000 : parseInt(val);
     const minQty = esSuelto ? 0.001 : 1;
     // [FEATURE-PESTAÑAS-CARRITO] Techo recalculado EN VIVO (stock real de la sucursal
     // menos lo reservado en otras pestañas), no el `item.stock` congelado desde que se
@@ -3232,7 +3259,7 @@ function verificarRecomendaciones() {
     divList.innerHTML = recs.map(rec => {
         const completo = rec.cubiertos === rec.total;
         const color    = completo ? '#2e7d32' : '#14ace7';
-        const paqData  = JSON.stringify(rec.paq).replace(/"/g, '&quot;');
+        const paqData  = esc(JSON.stringify(rec.paq));
         return `<div class="rec-item">
             <div class="rec-header">
                 <span class="rec-nombre">${esc(rec.paq.nombre)}</span>
@@ -3244,7 +3271,7 @@ function verificarRecomendaciones() {
             <div class="rec-desc">
                 ${completo
                     ? `${ICONS.checkBig} Tienes todos los productos (${rec.total}/${rec.total})`
-                    : `${rec.cubiertos}/${rec.total} productos · Falta: ${rec.faltantes.map(f=>f.nombre+' (×'+f.falta+')').join(', ')}`}
+                    : `${rec.cubiertos}/${rec.total} productos · Falta: ${rec.faltantes.map(f=>esc(f.nombre)+' (×'+f.falta+')').join(', ')}`}
             </div>
             <button class="rec-btn" style="background:${color};" onclick='agregarPaquete(${paqData})'>
                 ${completo ? `${ICONS.checkBig} Aplicar paquete al carrito` : `${ICONS.plus} Completar paquete (${rec.porcentaje}%)`}
@@ -3546,6 +3573,15 @@ function folioTerminalValor() {
     return String(document.getElementById(id)?.value || '').trim();
 }
 
+// [FIX-COBRO-DOBLE 2026-12-24] true mientras se registra una venta. Antes, cambiar una cantidad durante "Procesando..." volvia a
+// habilitar Cobrar (la venta quedaba registrada dos veces) y cambiar de pestaña hacia que al terminar se vaciara la otra venta,
+// dejando la ya cobrada lista para cobrarse de nuevo. Mientras se registra, la venta no se puede tocar.
+var cobrando = false;
+function bloquearVenta(si) {
+    cobrando = si;
+    document.querySelector('.content').inert = si;
+}
+
 function verificarCobrar() {
     const referenciaOk = (metodoPago !== 'Transferencia' || String(document.getElementById('transferReferencia')?.value || '').trim() !== '')
         && ((metodoPago !== 'Terminal' && metodoPago !== 'Mixto') || folioTerminalValor() !== '');
@@ -3560,7 +3596,7 @@ function verificarCobrar() {
         const recibido = parseFloat(document.getElementById('montoEfectivo').value) || 0;
         efectivoOk = total > 0 && recibido >= total;
     }
-    document.getElementById('btnCobrar').disabled = !(carrito.length > 0 && metodoPago && referenciaOk && mixtoOk && efectivoOk);
+    document.getElementById('btnCobrar').disabled = cobrando || !(carrito.length > 0 && metodoPago && referenciaOk && mixtoOk && efectivoOk);
     guardarEstadoVenta();
 }
 
@@ -3685,7 +3721,8 @@ function prepararVenta() {
 // ── Envío AJAX del formulario de venta (evita recargar la página y el catálogo) ─
 document.getElementById('formVenta').addEventListener('submit', function(e) {
     e.preventDefault();
-    if (!prepararVenta()) return;
+    if (cobrando || !prepararVenta()) return;
+    bloquearVenta(true);
 
     const btn = document.getElementById('btnCobrar');
     btn.disabled = true;
@@ -3697,6 +3734,7 @@ document.getElementById('formVenta').addEventListener('submit', function(e) {
     fetch('nuevaVenta.php', { method: 'POST', body: fd })
         .then(r => r.json())
         .then(res => {
+            bloquearVenta(false);
             if (!res.ok) throw new Error(res.error || 'Error desconocido');
 
             // Actualizar stock en productosGlobales para que refleje la venta
@@ -3766,8 +3804,10 @@ document.getElementById('formVenta').addEventListener('submit', function(e) {
             mostrarNotifTemporal(`${ICONS.warning} ${esc(msg)}`, 'error', 12000);
         })
         .finally(() => {
+            bloquearVenta(false);
             btn.disabled = false;
             btn.textContent = 'Cobrar';
+            regresarFocoAlScanner();
         });
 });
 
@@ -4209,7 +4249,7 @@ attachDropdownKeyNav(
     function () { document.getElementById('dropdownClientes').classList.remove('visible'); }
 );
 </script>
-<script src="../includes/seleccionar_cantidad.js?v=2"></script>
+<script src="../includes/seleccionar_cantidad.js?v=3"></script>
 <script src="../includes/anti_doble_envio.js"></script>
 </body>
 </html>

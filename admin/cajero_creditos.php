@@ -10,6 +10,8 @@ require_once __DIR__ . '/_admin_sidebar.php';
 verificarSesion();
 verificarRol(['Administrador', 'Cajero', 'Inventario/Cajero']);
 require_once '../includes/topbar_info.php';
+require_once '../includes/caja_abierta.php';
+require_once '../includes/venta_unica.php';
 require_once __DIR__ . '/_admin_sucursal_filtro.php';
 
 // [FIX-CAJA-REDIRECT-AJAX] El redirect por sucursalVista===0 (vista "Todas las sucursales",
@@ -252,6 +254,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'regis
         echo json_encode(['ok' => false, 'error' => 'Token de seguridad inválido. Recarga la página e intenta de nuevo.']);
         exit();
     }
+    responderSiAbonoRepetido($pdo); // [FIX-VENTA-REPETIDA] reintento de un pago que si se habia guardado
     try {
         // Caja abierta obligatoria, en la sucursal que se esta viendo/operando
         if ($sucursalVista === 0) throw new Exception('Selecciona una sucursal específica para registrar un pago.');
@@ -324,6 +327,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'regis
         // esta lectura; lo que sigue (validacion de monto, calculo de comision) no toca la
         // base de datos, asi que no le afecta quedar dentro de la transaccion.
         $pdo->beginTransaction();
+        if (!cajaSigueAbierta($pdo, $cajaIdAb)) throw new Exception(CAJA_YA_CERRADA);
 
         $stmtFolioAb = $pdo->prepare("
             SELECT COALESCE(MAX(CAST(folio AS UNSIGNED)), 0) + 1
@@ -447,6 +451,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'regis
 
         $pdo->commit();
         if ($lockAbAdquirido) $pdo->query("SELECT RELEASE_LOCK(" . $pdo->quote($folioLockAb) . ")");
+        recordarAbonoUnico($cliente_id, $metodo, $folioAbono, $anioFolioAb . $mesFolioAb);
         echo json_encode(['ok' => true, 'folio' => $folioAbono, 'periodo' => $anioFolioAb . $mesFolioAb]);
     } catch (\PDOException $e) {
         // [AUTOFIX] BUG-08: Errores PDO (técnicos) no se exponen al cliente
@@ -1755,10 +1760,10 @@ function submitAbono(e) {
     btn.textContent = 'Registrando...';
     document.getElementById('abMsgErr').style.display = 'none';
 
-    fetch('cajero_creditos.php', { method: 'POST', body: data })
-        .then(r => r.json())
+    CobroSeguro.enviar('pago', 'cajero_creditos.php', data, <?= intval($sucursalVista) ?>)
         .then(res => {
             if (res.ok) {
+                if (res.repetida) document.getElementById('abMsgOk').textContent = 'Este pago ya había quedado registrado a las ' + res.hora + ' (folio ' + res.folio + '). No se cobró otra vez.';
                 document.getElementById('abMsgOk').style.display = 'block';
                 // [FEATURE-TICKET-ABONO] (espejo de cajeroInventario/creditos.php)
                 if (res.folio) imprimirTicketAbono(res.folio, res.periodo);
@@ -1770,10 +1775,10 @@ function submitAbono(e) {
                 document.getElementById('abMsgErr').style.display = 'block';
             }
         })
-        .catch(() => {
+        .catch(err => {
             btn.disabled = false;
             btn.textContent = 'Registrar pago';
-            document.getElementById('abMsgErr').textContent = 'Error de conexion.';
+            document.getElementById('abMsgErr').textContent = err.message || 'Error de conexion.';
             document.getElementById('abMsgErr').style.display = 'block';
         });
 }
@@ -1786,6 +1791,7 @@ document.addEventListener('keydown', e => {
 });
 </script>
 <script src="../includes/seleccionar_cantidad.js?v=3"></script>
+<script src="../includes/cobro_seguro.js?v=1"></script>
 <!-- [FEATURE-CANCELAR-ABONO] ventanas para cancelar un pago (compartidas por las 4 pantallas de pagos) -->
 <script>window.AB_CANCEL = { url: 'cajero_creditos.php', token: <?= json_encode($_SESSION['csrf_token'] ?? '') ?> };</script>
 <script src="../includes/abonos_cancelar.js?v=5"></script>

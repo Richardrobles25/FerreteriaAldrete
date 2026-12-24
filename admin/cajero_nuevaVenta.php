@@ -10,6 +10,8 @@ require_once __DIR__ . '/_admin_sidebar.php';
 verificarSesion();
 verificarRol(['Administrador', 'Cajero', 'Inventario/Cajero']);
 require_once '../includes/topbar_info.php';
+require_once '../includes/caja_abierta.php';
+require_once '../includes/venta_unica.php';
 require_once __DIR__ . '/_admin_sucursal_filtro.php';
 
 // [FIX-SESSION-LOCK] Ver nota en cajeroInventario/nuevaVenta.php. Se libera hasta despues
@@ -117,8 +119,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['movimiento_caja'])) {
     if ($montoMov > 500000) {
         $msgMovCaja = 'error';
     } elseif ($tipoMov && $montoMov > 0.004 && $notaMov !== '') {
+        $pdo->beginTransaction();
+        if (!cajaSigueAbierta($pdo, $caja['caja_id'])) {
+            $pdo->rollBack();
+            header('Location: cajero_abrirCaja.php?msg=sinCaja');
+            exit();
+        }
         $pdo->prepare("INSERT INTO movimientos_caja (caja_id, usuario_id, sucursal_id, tipo, monto, nota) VALUES (?,?,?,?,?,?)")
             ->execute([$caja['caja_id'], $_SESSION['usuario_id'], $sucursalVista, $tipoMov, $montoMov, $notaMov]);
+        $pdo->commit();
         header('Location: cajero_nuevaVenta.php?msg_mov=' . $tipoMov);
         exit();
     } else {
@@ -516,6 +525,8 @@ if (isset($_GET['ticket_venta'])) {
 // ── Procesar venta ───────────────────────────────────────────────────────────
 $errorVenta = null;
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['confirmar_venta'])) {
+    // [FIX-VENTA-REPETIDA] Reintento de una venta que si se habia guardado: se contesta con esa misma venta.
+    if (verificarCSRF($_POST['_token'] ?? '')) responderSiVentaRepetida($pdo, is_scalar($_POST['metodo_pago'] ?? null) ? (string)$_POST['metodo_pago'] : '');
     // [FIX-CAJA-REDIRECT-AJAX] Sin caja abierta (se cerro en otra pestaña/dispositivo
     // mientras esta seguia abierta) ya no se corta con un redirect antes de este bloque —
     // eso rompia el fetch().then(r=>r.json()) del formulario, que SIEMPRE manda _ajax=1.
@@ -662,9 +673,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['confirmar_venta'])) {
 
         if (!$lockAdquirido) {
             $errorVenta = 'El sistema está procesando otra venta. Intenta de nuevo en unos segundos.';
+            if (!empty($_POST['_ajax'])) {
+                header('Content-Type: application/json');
+                echo json_encode(['ok' => false, 'error' => $errorVenta]);
+                exit();
+            }
         } else {
+        responderSiVentaRepetida($pdo, $metodo_pago, $folioLock);
         $pdo->beginTransaction();
         try {
+            if (!cajaSigueAbierta($pdo, $caja['caja_id'])) throw new Exception(CAJA_YA_CERRADA);
+
             // [FIX] SEC: Recalcular y validar los totales en el servidor.
             // subtotal/descuento/comision/total llegan del navegador y podían manipularse
             // con las DevTools (F12). Aquí se verifica que cuadren con los productos reales.
@@ -1102,6 +1121,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['confirmar_venta'])) {
             }
 
             $pdo->commit();
+            recordarVentaUnica($venta_id);
             $pdo->query("SELECT RELEASE_LOCK(" . $pdo->quote($folioLock) . ")");
             // AJAX: retornar JSON en lugar de redirigir
             if (!empty($_POST['_ajax'])) {
@@ -1768,6 +1788,7 @@ if (!$caja) {
 </div>
 
 <script src="../includes/carrito_cantidad.js?v=2"></script>
+<script src="../includes/cobro_seguro.js?v=1"></script>
 <script>
 const ICONS = <?= json_encode([
     'package'  => icono('package', '', 14),
@@ -3680,8 +3701,7 @@ document.getElementById('formVenta').addEventListener('submit', function(e) {
     const fd = new FormData(this);
     fd.append('_ajax', '1');
 
-    fetch('cajero_nuevaVenta.php', { method: 'POST', body: fd })
-        .then(r => r.json())
+    CobroSeguro.enviar('venta', 'cajero_nuevaVenta.php', fd, <?= intval($sucursalVista) ?>)
         .then(res => {
             bloquearVenta(false);
             if (!res.ok) throw new Error(res.error || 'Error desconocido');
@@ -3702,7 +3722,7 @@ document.getElementById('formVenta').addEventListener('submit', function(e) {
                 notif.style.cssText = 'position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:9999;white-space:nowrap;';
                 document.body.appendChild(notif);
             }
-            notif.innerHTML = `<span>${ICONS.checkBig} Venta registrada correctamente.</span>
+            notif.innerHTML = `<span>${ICONS.checkBig} ${res.repetida ? `Esta venta ya había quedado registrada a las ${esc(res.hora)} (folio ${esc(res.folio)}). No se cobró otra vez.` : 'Venta registrada correctamente.'}</span>
                 <button class="btn-print-ticket" onclick="imprimirTicket(${res.venta_id})">${ICONS.printer} Imprimir ticket</button>`;
             notif.style.display = 'flex';
             setTimeout(() => { notif.style.display = 'none'; }, 12000);
@@ -3757,6 +3777,8 @@ document.getElementById('formVenta').addEventListener('submit', function(e) {
             btn.disabled = false;
             btn.textContent = 'Cobrar';
             regresarFocoAlScanner();
+            // Tras un cobro rechazado el cursor quedaba en la nada y el siguiente escaneo se perdia
+            if (!modoScannerActivo && document.activeElement === document.body) document.getElementById('inputProducto').focus();
         });
 });
 

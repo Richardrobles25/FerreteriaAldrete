@@ -10,6 +10,7 @@ require_once __DIR__ . '/_admin_sidebar.php';
 verificarSesion();
 verificarRol(['Administrador', 'Cajero', 'Inventario/Cajero']);
 require_once '../includes/topbar_info.php';
+require_once '../includes/caja_abierta.php';
 require_once __DIR__ . '/_admin_sucursal_filtro.php';
 
 if ($sucursalVista === 0) {
@@ -68,6 +69,7 @@ if (isset($_GET['liquidar'])) {
     if ($ventaLiq) {
         $pdo->beginTransaction();
         try {
+            if (!cajaSigueAbierta($pdo, $cajaActualId)) { $pdo->rollBack(); header('Location: cajero_abrirCaja.php?msg=sinCaja'); exit(); }
             // Marcar como completada y REASIGNAR la venta a la caja abierta actual.
             // Antes conservaba el caja_id de cuando se creo la pendiente: si esa caja ya
             // estaba cerrada (pendiente de un dia anterior), el dinero cobrado hoy entraba

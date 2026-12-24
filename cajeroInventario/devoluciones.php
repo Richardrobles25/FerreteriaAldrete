@@ -6,6 +6,8 @@ require_once '../includes/auth.php';
 require_once '../includes/icons.php';
 require_once '../config/database.php';
 require_once '../includes/topbar_info.php';
+require_once '../includes/caja_abierta.php';
+require_once '../includes/abonos_cancelacion.php'; // perdon de mora pendiente al cancelar una devolucion
 verificarSesion();
 verificarRol(['Administrador', 'Cajero', 'Inventario/Cajero']);
 
@@ -338,6 +340,7 @@ if (isset($_GET['cancelar_dev'])) {
 
     $pdo->beginTransaction();
     try {
+        if (!cajaSigueAbierta($pdo, $cajaId)) { $pdo->rollBack(); header('Location: abrirCaja.php?msg=sinCaja'); exit(); }
         // [FIX-RACE-CANCELAR-DEVOLUCION] Las revisiones de arriba (ya cancelada / piezas ya regresadas) se hicieron SIN candado: un doble clic
         // en "Cancelar" (o dos cajas a la vez) revertia el stock y el total dos veces, y un "Regresado al proveedor" confirmado justo en medio
         // se pisaba como "Cancelado" metiendo de vuelta al inventario una pieza que ya se habia entregado. Se vuelve a leer todo bajo candado.
@@ -445,6 +448,17 @@ if (isset($_GET['cancelar_dev'])) {
             $estadoRestaurado = ($cred['estado'] === 'Liquidado' && $reduccionOriginal > 0.001) ? 'Activo' : $cred['estado'];
             $pdo->prepare("UPDATE creditos SET saldo_pendiente = saldo_pendiente + ?, estado = ? WHERE credito_id = ?")
                 ->execute([$reduccionOriginal, $estadoRestaurado, $cred['credito_id']]);
+            // [FIX-MORA-PERDONADA-AL-CANCELAR-DEV] Si una mora se perdono cuando el saldo ya no alcanzaba para descontarla toda,
+            // al volver a subir el saldo se termina de descontar (igual que al cancelar un pago); antes se volvia a cobrar.
+            $saldoCred = round(floatval($cred['saldo_pendiente']) + $reduccionOriginal, 2);
+            foreach ($reduccionOriginal > 0.001 ? abonoCancelMoraPorPerdonar($pdo, intval($cred['credito_id'])) : [] as $p) {
+                $ded = min($p['falta'], $saldoCred);
+                if ($ded <= 0) break;
+                $pdo->prepare("UPDATE mora_cancelaciones SET monto = monto + ? WHERE cancelacion_id = ?")->execute([$ded, $p['id']]);
+                $saldoCred = round($saldoCred - $ded, 2);
+                $pdo->prepare("UPDATE creditos SET saldo_pendiente = ?, estado = IF(? <= 0.001, 'Liquidado', estado) WHERE credito_id = ?")
+                    ->execute([$saldoCred, $saldoCred, $cred['credito_id']]);
+            }
         }
 
         // Marcar devolución como cancelada
@@ -960,6 +974,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             $pdo->beginTransaction();
             try {
+                if (!cajaSigueAbierta($pdo, $cajaId)) { $pdo->rollBack(); header('Location: abrirCaja.php?msg=sinCaja'); exit(); }
                 // Registrar la devolución como grupo (permite cancelación posterior)
                 // [AUTOFIX] Incluir subtotal_final_devuelto para auditoría y cálculo preciso de comisión
                 $pdo->prepare("INSERT INTO devoluciones (venta_id, usuario_id, total_devuelto, subtotal_bruto_devuelto, subtotal_final_devuelto, comision_devuelta) VALUES (?,?,?,?,?,?)")

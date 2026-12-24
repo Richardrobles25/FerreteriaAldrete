@@ -9,6 +9,7 @@ require_once __DIR__ . '/_admin_sidebar.php';
 verificarSesion();
 verificarRol(['Administrador', 'Cajero', 'Inventario/Cajero']);
 require_once '../includes/topbar_info.php';
+require_once '../includes/caja_abierta.php';
 require_once __DIR__ . '/_admin_sucursal_filtro.php';
 
 if ($sucursalVista === 0) {
@@ -24,6 +25,9 @@ if (!$caja) {
     header('Location: cajero_inicio.php?msg=sinCaja');
     exit();
 }
+
+// [FIX-CORTE-SIMULTANEO] Al cerrar, la caja se aparta ANTES de sumar (ver includes/caja_abierta.php)
+if ($_SERVER['REQUEST_METHOD'] === 'POST') apartarCajaParaCorte($pdo, $caja['caja_id']);
 
 // Resumen de ventas de la caja actual
 $stmtVentas = $pdo->prepare("
@@ -121,6 +125,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             WHERE caja_id = ? AND estado = 'Abierta'
         ");
         $stmtCierre->execute([$monto_cierre, $efectivoEsperado, $diferencia, $observaciones_cierre, $caja['caja_id']]);
+        $pdo->commit();
 
         // [FIX-MEDIO-D3-07] Antes se redirigia a "cajaCerrada" sin verificar si el UPDATE
         // realmente afecto una fila. Si dos peticiones de cierre llegaban casi juntas (doble
@@ -137,6 +142,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         header('Location: cajero_inicio.php?msg=cajaCerrada');
         exit();
     }
+    $pdo->rollBack(); // no se cerro (monto invalido): se suelta la caja
 }
 ?>
 <!DOCTYPE html>

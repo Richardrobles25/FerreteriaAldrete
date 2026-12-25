@@ -18,3 +18,29 @@ function apartarCajaParaCorte(PDO $pdo, $cajaId): void {
     $pdo->beginTransaction();
     $pdo->prepare("SELECT caja_id FROM cajas WHERE caja_id = ? FOR UPDATE")->execute([intval($cajaId)]);
 }
+
+// [FIX-CORTE-DEVOLUCION-OTRA-CAJA] Una devolucion de una venta en EFECTIVO baja el total de la venta, y con eso baja el esperado de
+// la caja que VENDIO. Es correcto si el dinero salio de esa misma caja; pero si la hizo otro cajero, el dinero salio de la otra
+// (que ya tiene su Retiro) y se descontaba dos veces. Al cancelar pasaba al reves: el total vuelve a subir en la caja que vendio
+// aunque el cliente le haya regresado el dinero a otra (que ya tiene su Ingreso) y se sumaba dos veces.
+// Regresa [lo que hay que sumar, lo que hay que restar] al efectivo esperado de esa caja.
+function ajusteDevolucionesOtraCaja(PDO $pdo, $cajaId): array {
+    $s = $pdo->prepare("
+        SELECT d.devolucion_id, d.cancelada_en,
+               SUM(CASE WHEN m.tipo = 'Retiro' THEN m.monto ELSE 0 END)                                AS retiros,
+               SUM(CASE WHEN m.tipo = 'Retiro'  AND m.caja_id <> v.caja_id THEN m.monto ELSE 0 END)    AS pagado_en_otra,
+               SUM(CASE WHEN m.tipo = 'Ingreso' AND m.caja_id <> v.caja_id THEN m.monto ELSE 0 END)    AS cobrado_en_otra
+        FROM ventas v
+        JOIN devoluciones d     ON d.venta_id = v.venta_id
+        JOIN movimientos_caja m ON m.devolucion_id = d.devolucion_id
+        WHERE v.caja_id = ? AND v.metodo_pago = 'Efectivo'
+        GROUP BY d.devolucion_id, d.cancelada_en
+    ");
+    $s->execute([intval($cajaId)]);
+    $sumar = 0.0; $restar = 0.0;
+    foreach ($s->fetchAll(PDO::FETCH_ASSOC) as $d) {
+        if ($d['cancelada_en'] === null)            $sumar  += floatval($d['pagado_en_otra']);   // sigue vigente y la pago otra caja
+        elseif (floatval($d['retiros']) <= 0.001)   $restar += floatval($d['cobrado_en_otra']);  // la pago esta caja, pero al cancelar el dinero entro a otra
+    }
+    return [round($sumar, 2), round($restar, 2)];
+}

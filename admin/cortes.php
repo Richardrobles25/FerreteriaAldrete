@@ -9,6 +9,7 @@ require_once __DIR__ . '/_admin_sidebar.php';
 verificarSesion();
 verificarRol(['Administrador']);
 require_once '../includes/topbar_info.php';
+require_once '../includes/caja_abierta.php';
 
 $fechaInicio = is_scalar($_GET['fecha_inicio'] ?? null) ? $_GET['fecha_inicio'] : date('Y-m-d');
 $fechaFin    = is_scalar($_GET['fecha_fin'] ?? null) ? $_GET['fecha_fin'] : date('Y-m-d');
@@ -86,8 +87,10 @@ $cortes = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
 foreach ($cortes as &$c) {
     if ($c['estado'] === 'Abierta') {
+        // [FIX-CORTE-DEVOLUCION-OTRA-CAJA] mismo ajuste que hace el corte de caja
+        [$devPagadasEnOtra, $devCanceladasEnOtra] = ajusteDevolucionesOtraCaja($pdo, $c['caja_id']);
         $c['esperado_tiempo_real'] = floatval($c['monto_apertura']) + floatval($c['ef']) + floatval($c['mixto_ef'])
-            + floatval($c['ingresos_cash']) - floatval($c['retiros_cash']);
+            + floatval($c['ingresos_cash']) - floatval($c['retiros_cash']) + $devPagadasEnOtra - $devCanceladasEnOtra;
     }
 }
 unset($c);

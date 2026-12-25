@@ -76,11 +76,15 @@ $totalRetirosNoCash  = array_sum(array_column(array_values($retirosNoCash), 'mon
 
 // Efectivo esperado = apertura + ventas en efectivo + ingresos en efectivo - retiros en efectivo
 // (los retiros incluyen los reembolsos de devoluciones, que siempre salen del cajón)
+// [FIX-CORTE-DEVOLUCION-OTRA-CAJA] +/- devoluciones de ventas de esta caja cuyo dinero se movio en otra (ver includes/caja_abierta.php)
+[$devPagadasEnOtra, $devCanceladasEnOtra] = ajusteDevolucionesOtraCaja($pdo, $caja['caja_id']);
 $efectivoEsperado = floatval($caja['monto_apertura'])
                   + floatval($resumen['ef'])
                   + floatval($resumen['mixto_ef'])
                   + $totalIngresosCash
-                  - $totalRetiros;
+                  - $totalRetiros
+                  + $devPagadasEnOtra
+                  - $devCanceladasEnOtra;
 
 // Procesar cierre
 $errores = [];
@@ -372,6 +376,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     <?php endif; ?>
                     <?php if ($totalRetiros > 0): ?>
                     <div class="fila negativo"><span>- Retiros de caja (efectivo)</span><span>-$<?= number_format($totalRetiros,2) ?></span></div>
+                    <?php endif; ?>
+                    <?php if ($devPagadasEnOtra > 0): ?>
+                    <div class="fila positivo"><span>+ Devoluciones de tus ventas pagadas en otra caja <em style="font-size:11px;">(ese dinero no salió de aquí)</em></span><span>+$<?= number_format($devPagadasEnOtra,2) ?></span></div>
+                    <?php endif; ?>
+                    <?php if ($devCanceladasEnOtra > 0): ?>
+                    <div class="fila negativo"><span>- Devoluciones canceladas en otra caja <em style="font-size:11px;">(ese dinero entró allá)</em></span><span>-$<?= number_format($devCanceladasEnOtra,2) ?></span></div>
                     <?php endif; ?>
                     <?php if ($totalRetirosNoCash > 0): ?>
                     <div class="fila" style="font-size:12px;color:#888;"><span><?= icono('arrow-down-left', '', 13) ?> Cancelaciones de pagos con terminal/transferencia <em style="font-size:11px;">(y devoluciones antiguas; no restan del físico)</em></span><span>-$<?= number_format($totalRetirosNoCash,2) ?></span></div>

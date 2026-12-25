@@ -39,6 +39,15 @@ if ($_SESSION['rol'] === 'Administrador') {
     $_stmtCajaGuard->execute([$_SESSION['usuario_id'], $sucursalVista]);
 }
 $cajaId = intval($_stmtCajaGuard->fetchColumn() ?: 0);
+// [FIX-DEV-CAJA-PROPIA-ADMIN] Devoluciones de ventas A CREDITO hechas (o canceladas) por un Administrador que tiene SU caja abierta
+// en esta sucursal: el reembolso sale de la suya. Antes caia en la ultima caja que se abrio, aunque fuera la de otro cajero, y
+// descuadraba los dos cortes. Sin caja propia sigue igual (la de un cajero). Las ventas de contado no cambian.
+$cajaPropiaAdmin = 0;
+if ($cajaId && $_SESSION['rol'] === 'Administrador') {
+    $_stmtCajaPropia = $pdo->prepare("SELECT caja_id FROM cajas WHERE usuario_id = ? AND sucursal_id = ? AND estado = 'Abierta' LIMIT 1");
+    $_stmtCajaPropia->execute([$_SESSION['usuario_id'], $sucursalVista]);
+    $cajaPropiaAdmin = intval($_stmtCajaPropia->fetchColumn() ?: 0);
+}
 
 $errores = [];
 $exito   = false;
@@ -296,6 +305,7 @@ if (isset($_GET['cancelar_dev'])) {
     if (!$dev)                                                  { header('Location: cajero_devoluciones.php?msg=error_cancelar');  exit(); }
     if (!empty($dev['cancelada_en']))                           { header('Location: cajero_devoluciones.php?msg=ya_cancelada');    exit(); }
     if ((time() - strtotime($dev['procesada_en'])) > 86400)    { header('Location: cajero_devoluciones.php?msg=fuera_plazo');     exit(); }
+    if ($cajaPropiaAdmin && in_array($dev['metodo_pago'] ?? '', ['Credito', 'Crédito'], true)) $cajaId = $cajaPropiaAdmin;
 
     $stmtM = $pdo->prepare("SELECT * FROM movimientos_inventario WHERE devolucion_id = ? AND tipo = 'Entrada'");
     $stmtM->execute([$devolucion_id]);
@@ -405,7 +415,7 @@ if (isset($_GET['cancelar_dev'])) {
         // vuelta inflaba el saldo mas alla de lo que realmente se debia antes de
         // devolver. La reduccion real que sufrio el saldo fue $totalDevuelto menos lo
         // que se reembolso en efectivo (montoRetiroOrig) — eso es lo que hay que restaurar.
-        $stmtCred = $pdo->prepare("SELECT credito_id, saldo_pendiente, estado FROM creditos WHERE venta_id = ? AND estado IN ('Activo','Vencido','Liquidado') FOR UPDATE");
+        $stmtCred = $pdo->prepare("SELECT credito_id, venta_id, saldo_pendiente, estado, fecha_limite, mora_acumulada FROM creditos WHERE venta_id = ? AND estado IN ('Activo','Vencido','Liquidado') FOR UPDATE");
         $stmtCred->execute([$dev['venta_id']]);
         $cred = $stmtCred->fetch(PDO::FETCH_ASSOC);
         if ($cred) {
@@ -417,9 +427,13 @@ if (isset($_GET['cancelar_dev'])) {
             // resetearse a "Activo". Solo se saca de "Liquidado" (ya no aplica con saldo > 0).
             // [FIX-CANCELAR-DEV-CREDITO-EN-CERO] Si la devolucion se habia reembolsado toda en efectivo, el saldo no sube
             // nada: el credito sigue Liquidado. Antes quedaba "Activo" debiendo $0 y el siguiente pago le ponia un abono de $0.
-            $estadoRestaurado = ($cred['estado'] === 'Liquidado' && $reduccionOriginal > 0.001) ? 'Activo' : $cred['estado'];
-            $pdo->prepare("UPDATE creditos SET saldo_pendiente = saldo_pendiente + ?, estado = ? WHERE credito_id = ?")
-                ->execute([$reduccionOriginal, $estadoRestaurado, $cred['credito_id']]);
+            // [FIX-CANCELAR-DEV-ESTADO] Si el credito ya habia caido en mora (o su fecha ya paso) vuelve a "Vencido", no a
+            // "Activo", y vuelve a verse su ultima mora: queda como estaba antes de la devolucion (igual que al cancelar un pago).
+            $estadoRestaurado = $reduccionOriginal > 0.001 ? abonoCancelEstadoRestaurado($pdo, $cred) : $cred['estado'];
+            $moraRestaurada   = round(floatval($cred['mora_acumulada']), 2);
+            if ($reduccionOriginal > 0.001 && $moraRestaurada <= 0.004) $moraRestaurada = abonoCancelMoraVisible($pdo, $cred, [], $devolucion_id);
+            $pdo->prepare("UPDATE creditos SET saldo_pendiente = saldo_pendiente + ?, estado = ?, mora_acumulada = ? WHERE credito_id = ?")
+                ->execute([$reduccionOriginal, $estadoRestaurado, $moraRestaurada, $cred['credito_id']]);
             // [FIX-MORA-PERDONADA-AL-CANCELAR-DEV] Si una mora se perdono cuando el saldo ya no alcanzaba para descontarla toda,
             // al volver a subir el saldo se termina de descontar (igual que al cancelar un pago); antes se volvia a cobrar.
             $saldoCred = round(floatval($cred['saldo_pendiente']) + $reduccionOriginal, 2);
@@ -428,8 +442,8 @@ if (isset($_GET['cancelar_dev'])) {
                 if ($ded <= 0) break;
                 $pdo->prepare("UPDATE mora_cancelaciones SET monto = monto + ? WHERE cancelacion_id = ?")->execute([$ded, $p['id']]);
                 $saldoCred = round($saldoCred - $ded, 2);
-                $pdo->prepare("UPDATE creditos SET saldo_pendiente = ?, estado = IF(? <= 0.001, 'Liquidado', estado) WHERE credito_id = ?")
-                    ->execute([$saldoCred, $saldoCred, $cred['credito_id']]);
+                $pdo->prepare("UPDATE creditos SET saldo_pendiente = ?, estado = IF(? <= 0.001, 'Liquidado', estado), mora_acumulada = IF(? <= 0.001, 0, mora_acumulada) WHERE credito_id = ?")
+                    ->execute([$saldoCred, $saldoCred, $saldoCred, $cred['credito_id']]);
             }
         }
 
@@ -914,6 +928,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $comisionDevuelta = 0.0;
             }
 
+            if ($cajaPropiaAdmin && $ventaInfo['metodo_pago'] === 'Credito') $cajaId = $cajaPropiaAdmin;
             $pdo->beginTransaction();
             try {
                 if (!cajaSigueAbierta($pdo, $cajaId)) { $pdo->rollBack(); header('Location: cajero_abrirCaja.php?msg=sinCaja'); exit(); }

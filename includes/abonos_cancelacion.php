@@ -204,7 +204,7 @@ function abonoCancelEstadoRestaurado(PDO $pdo, array $cred): string {
  * La mora se registra con la fecha de su corte y se aplica al dia siguiente o despues: un pago hecho en una fecha
  * posterior al corte ocurrio despues de la mora (y la limpio); uno del mismo dia del corte ocurrio antes.
  */
-function abonoCancelMoraVisible(PDO $pdo, array $cred, array $idsPago): float {
+function abonoCancelMoraVisible(PDO $pdo, array $cred, array $idsPago, int $sinDevolucion = 0): float {
     $creditoId = intval($cred['credito_id']);
     $st = $pdo->prepare("SELECT mora_id, monto, created_at FROM movimientos_mora WHERE credito_id = ? ORDER BY mora_id DESC LIMIT 1");
     $st->execute([$creditoId]);
@@ -229,10 +229,11 @@ function abonoCancelMoraVisible(PDO $pdo, array $cred, array $idsPago): float {
     $ultimoPago = $sp->fetchColumn();
     if ($ultimoPago && $fechaMora < substr((string)$ultimoPago, 0, 10)) return 0.0;
 
-    // Una devolucion de esa venta posterior a la mora tambien la limpia.
+    // Una devolucion de esa venta posterior a la mora tambien la limpia (las ya canceladas no cuentan, ni la que se esta
+    // cancelando en este momento: $sinDevolucion).
     if (!empty($cred['venta_id'])) {
-        $sd = $pdo->prepare("SELECT MAX(procesada_en) FROM devoluciones WHERE venta_id = ?");
-        $sd->execute([intval($cred['venta_id'])]);
+        $sd = $pdo->prepare("SELECT MAX(procesada_en) FROM devoluciones WHERE venta_id = ? AND cancelada_en IS NULL AND devolucion_id <> ?");
+        $sd->execute([intval($cred['venta_id']), $sinDevolucion]);
         $ultimaDev = $sd->fetchColumn();
         if ($ultimaDev && $fechaMora < substr((string)$ultimaDev, 0, 10)) return 0.0;
     }
